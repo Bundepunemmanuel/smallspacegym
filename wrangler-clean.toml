@@ -1,0 +1,12 @@
+name = "smallspacegym-automation"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+account_id = "b22f420b6277542d75a2759bef5ca3b6"
+[ai]
+binding = "AI"
+[[d1_databases]]
+binding = "DB"
+database_name = "smallspacegym"
+database_id = "e1eac6e5-7308-486a-9c97-f40ac7bcb136"
+[triggers]
+crons = ["0 13 * * *"]
