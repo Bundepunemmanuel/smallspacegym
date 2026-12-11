@@ -1,0 +1,338 @@
+// Entry point — wires routes to agents, plus a simple cookie-based ops
+// dashboard so the password only has to be entered once per browser.
+
+import { runTopicScout } from './agents/topicScout.js';
+import { runViabilityChecker } from './agents/viabilityChecker.js';
+
+const SESSION_COOKIE = 'sgym_ops_session';
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === '/health') {
+      try {
+        const categories = await env.DB
+          .prepare('SELECT slug, validated FROM categories ORDER BY slug')
+          .all();
+        const topicCount = await env.DB
+          .prepare('SELECT COUNT(*) as n FROM topics')
+          .first();
+
+        return Response.json({
+          ok: true,
+          db_connected: true,
+          categories: categories.results,
+          seeded_topics: topicCount.n,
+          secrets_present: {
+            GITHUB_PAT: Boolean(env.GITHUB_PAT),
+            EXA_API_KEY: Boolean(env.EXA_API_KEY),
+            GROQ_API_KEY: Boolean(env.GROQ_API_KEY),
+          },
+        });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 500 });
+      }
+    }
+
+    // --- Dashboard: login form + buttons, auth via cookie after first login ---
+    if (url.pathname === '/dashboard') {
+      if (!checkOpsPassword(request, env)) {
+        return htmlResponse(renderLoginPage(false));
+      }
+      return htmlResponse(renderDashboardPage());
+    }
+
+    if (url.pathname === '/dashboard/login' && request.method === 'POST') {
+      const form = await request.formData();
+      const password = form.get('password');
+      if (password && password === env.REVIEW_DASHBOARD_PASSWORD) {
+        const headers = new Headers({ Location: '/dashboard' });
+        headers.append(
+          'Set-Cookie',
+          `${SESSION_COOKIE}=${encodeURIComponent(password)}; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax`
+        );
+        return new Response(null, { status: 302, headers });
+      }
+      return htmlResponse(renderLoginPage(true), 401);
+    }
+
+    // --- Agent triggers + debug routes (now also accept the dashboard's cookie) ---
+    if (url.pathname === '/run/topic-scout') {
+      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      try {
+        const summary = await runTopicScout(env);
+        return Response.json({ ok: true, summary });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 500 });
+      }
+    }
+
+    if (url.pathname === '/run/viability-checker') {
+      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      try {
+        const summary = await runViabilityChecker(env);
+        return Response.json({ ok: true, summary });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 500 });
+      }
+    }
+
+    if (url.pathname === '/debug/topics') {
+      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      try {
+        const { results } = await env.DB
+          .prepare(
+            `SELECT id, category_slug, keyword, status, rejection_reason, source, created_at
+             FROM topics ORDER BY id DESC LIMIT 40`
+          )
+          .all();
+        return Response.json({ ok: true, topics: results });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 500 });
+      }
+    }
+
+    if (url.pathname === '/debug/status-counts') {
+      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      try {
+        const { results } = await env.DB
+          .prepare(`SELECT status, COUNT(*) as n FROM topics GROUP BY status ORDER BY n DESC`)
+          .all();
+        return Response.json({ ok: true, status_counts: results });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 500 });
+      }
+    }
+
+    return new Response(
+      'Small Space Gym automation Worker is running. Try /dashboard.',
+      { status: 200 }
+    );
+  },
+
+  async scheduled(event, env, ctx) {
+    console.log('Scheduled run triggered at', new Date(event.scheduledTime).toISOString());
+  },
+};
+
+function checkOpsPassword(request, env) {
+  if (!env.REVIEW_DASHBOARD_PASSWORD) return false;
+  const headerVal = request.headers.get('x-ops-password');
+  const url = new URL(request.url);
+  const queryVal = url.searchParams.get('password');
+  const cookieVal = getCookie(request, SESSION_COOKIE);
+  return (
+    headerVal === env.REVIEW_DASHBOARD_PASSWORD ||
+    queryVal === env.REVIEW_DASHBOARD_PASSWORD ||
+    cookieVal === env.REVIEW_DASHBOARD_PASSWORD
+  );
+}
+
+function getCookie(request, name) {
+  const cookieHeader = request.headers.get('Cookie') || '';
+  const match = cookieHeader.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function htmlResponse(body, status = 200) {
+  return new Response(body, { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+}
+
+function renderLoginPage(wrongPassword) {
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Small Space Gym — Ops Login</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 400px; margin: 60px auto; padding: 0 20px; }
+  input { width: 100%; padding: 12px; font-size: 16px; margin: 8px 0; box-sizing: border-box; }
+  button { width: 100%; padding: 12px; font-size: 16px; background: #222; color: #fff; border: none; border-radius: 6px; margin-top: 8px; }
+  .error { color: #c00; margin-top: 8px; }
+</style>
+</head>
+<body>
+  <h2>Small Space Gym — Ops</h2>
+  <form method="POST" action="/dashboard/login">
+    <input type="password" name="password" placeholder="Password" autofocus required>
+    <button type="submit">Log in</button>
+  </form>
+  ${wrongPassword ? `<p class="error">Wrong password.</p>` : ''}
+</body>
+</html>`;
+}
+
+function renderDashboardPage() {
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Small Space Gym — Dashboard</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 700px; margin: 24px auto; padding: 0 16px; }
+  h2 { margin-bottom: 4px; }
+  .section { margin: 20px 0; }
+  button.action { display: block; width: 100%; padding: 14px; margin: 8px 0; background: #222; color: #fff; border: none; border-radius: 6px; text-align: center; font-size: 15px; }
+  button.action.secondary { background: #eee; color: #222; }
+  button.action:disabled { opacity: 0.6; }
+  #results { margin-top: 20px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; vertical-align: top; border-bottom: 1px solid #eee; }
+  th { border-bottom: 1px solid #999; white-space: nowrap; }
+  td { max-width: 260px; }
+  ul.fields { padding-left: 18px; margin: 0 0 12px; font-size: 14px; }
+  .tablewrap { overflow-x: auto; margin-bottom: 16px; }
+  .err { color: #c00; }
+  details summary { cursor: pointer; color: #555; font-size: 13px; }
+  pre { white-space: pre-wrap; font-size: 11px; background: #f5f5f5; padding: 8px; border-radius: 6px; overflow-x: auto; }
+</style>
+</head>
+<body>
+  <h2>Small Space Gym — Ops Dashboard</h2>
+  <div class="section">
+    <strong>Run agents</strong>
+    <button class="action" onclick="runAction('/run/topic-scout', this)">Run Topic Scout</button>
+    <button class="action" onclick="runAction('/run/viability-checker', this)">Run Viability Checker</button>
+  </div>
+  <div class="section">
+    <strong>Inspect data</strong>
+    <button class="action secondary" onclick="runAction('/debug/status-counts', this)">Status counts</button>
+    <button class="action secondary" onclick="runAction('/debug/topics', this)">Recent topics</button>
+    <button class="action secondary" onclick="runAction('/health', this)">Health check</button>
+  </div>
+  <div id="results"></div>
+
+<script>
+// Generic renderer — works for ANY agent's output shape (current or future),
+// as long as it's a flat-ish object with some array-of-results fields, which
+// is the pattern every agent here follows. No per-agent UI code needed.
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// A "list of search-result-like objects" (anything with a .url on each item)
+// gets rendered as real tappable links + snippet, not flattened to raw JSON
+// text — this is what makes reality_evidence / saturation_evidence usable
+// instead of an unreadable blob. Marked with __html so the table cell knows
+// to output it raw instead of escaping it.
+function isEvidenceList(value) {
+  return Array.isArray(value) && value.length > 0 && typeof value[0] === 'object' && value[0] !== null && 'url' in value[0];
+}
+
+function evidenceListToHtml(results) {
+  return results.map(function (r) {
+    var title = escapeHtml(r.title || r.url || '');
+    var url = escapeHtml(r.url || '#');
+    var snippet = r.snippet
+      ? '<br><span style="color:#666;font-size:12px">' + escapeHtml(r.snippet) + '</span>'
+      : '';
+    return '<div style="margin-bottom:8px"><a href="' + url + '" target="_blank" rel="noopener">' + title + '</a>' + snippet + '</div>';
+  }).join('');
+}
+
+function flattenObj(obj, prefix) {
+  prefix = prefix || '';
+  var result = {};
+  for (var key in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    var value = obj[key];
+    var newKey = prefix ? prefix + '.' + key : key;
+    if (isEvidenceList(value)) {
+      result[newKey] = { __html: evidenceListToHtml(value) };
+    } else if (Array.isArray(value)) {
+      result[newKey] = value.length && typeof value[0] === 'object'
+        ? JSON.stringify(value)
+        : value.join(', ');
+    } else if (value !== null && typeof value === 'object') {
+      Object.assign(result, flattenObj(value, newKey));
+    } else {
+      result[newKey] = value;
+    }
+  }
+  return result;
+}
+
+function cellValue(v) {
+  if (v && typeof v === 'object' && Object.prototype.hasOwnProperty.call(v, '__html')) return v.__html;
+  return escapeHtml(v === undefined || v === null ? '' : v);
+}
+
+function renderArrayAsTable(arr) {
+  if (!arr.length) return '<p>(empty)</p>';
+  var flat = arr.map(function (item) { return flattenObj(item); });
+  var allKeys = [];
+  flat.forEach(function (o) {
+    Object.keys(o).forEach(function (k) { if (allKeys.indexOf(k) === -1) allKeys.push(k); });
+  });
+  var html = '<div class="tablewrap"><table><tr>';
+  allKeys.forEach(function (k) { html += '<th>' + escapeHtml(k) + '</th>'; });
+  html += '</tr>';
+  flat.forEach(function (row) {
+    html += '<tr>';
+    allKeys.forEach(function (k) {
+      html += '<td>' + cellValue(row[k]) + '</td>';
+    });
+    html += '</tr>';
+  });
+  html += '</table></div>';
+  return html;
+}
+
+function renderResult(data) {
+  var arrays = {};
+  var rest = {};
+  for (var key in data) {
+    if (!Object.prototype.hasOwnProperty.call(data, key)) continue;
+    if (Array.isArray(data[key])) arrays[key] = data[key];
+    else rest[key] = data[key];
+  }
+
+  var html = '';
+  if (data.error) {
+    html += '<p class="err">Error: ' + escapeHtml(data.error) + '</p>';
+  }
+
+  var flatRest = flattenObj(rest);
+  var restKeys = Object.keys(flatRest);
+  if (restKeys.length) {
+    html += '<ul class="fields">';
+    restKeys.forEach(function (k) {
+      html += '<li><strong>' + escapeHtml(k) + ':</strong> ' + cellValue(flatRest[k]) + '</li>';
+    });
+    html += '</ul>';
+  }
+
+  for (var arrKey in arrays) {
+    html += '<h4>' + escapeHtml(arrKey) + '</h4>' + renderArrayAsTable(arrays[arrKey]);
+  }
+
+  html += '<details><summary>Raw JSON</summary><pre>' + escapeHtml(JSON.stringify(data, null, 2)) + '</pre></details>';
+  return html;
+}
+
+async function runAction(url, btn) {
+  var resultsDiv = document.getElementById('results');
+  resultsDiv.innerHTML = '<p>Running…</p>';
+  btn.disabled = true;
+  try {
+    var res = await fetch(url, { credentials: 'same-origin' });
+    var data = await res.json();
+    resultsDiv.innerHTML = renderResult(data);
+  } catch (err) {
+    resultsDiv.innerHTML = '<p class="err">Request failed: ' + escapeHtml(err.message) + '</p>';
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>`;
+}
