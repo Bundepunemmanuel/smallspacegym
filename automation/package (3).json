@@ -1,0 +1,18 @@
+{
+  "name": "smallspacegym-automation",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:schema": "wrangler d1 execute smallspacegym --remote --file=./schema.sql",
+    "db:seed": "wrangler d1 execute smallspacegym --remote --file=./seed.sql",
+    "db:check": "wrangler d1 execute smallspacegym --remote --command=\"SELECT slug, validated FROM categories;\""
+  },
+  "devDependencies": {
+    "wrangler": "^3.90.0"
+  },
+  "dependencies": {
+    "@cf-wasm/photon": "^0.3.4"
+  }
+}
