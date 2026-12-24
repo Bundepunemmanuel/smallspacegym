@@ -9,6 +9,8 @@ export const POSTING_CAP = {
 
 // Assembler's actual enforced daily limit — chosen within the 5-10 range above.
 export const DAILY_POSTING_CAP = 8;
+export const DAILY_STOCK_BOARD_CAP = 2; // pilates-workout-corners (0 Neurons)
+export const DAILY_AI_BOARD_CAP = DAILY_POSTING_CAP - DAILY_STOCK_BOARD_CAP; // 6 AI boards/day
 
 // Cloudflare Workers AI free-tier budget (resets daily at 00:00 UTC)
 export const NEURON_DAILY_LIMIT = 10000;
@@ -85,6 +87,10 @@ export const STATUS = {
 
 export const SITE_BASE_URL = 'https://smallspacegym.vercel.app';
 
+// Boards that strictly use real free stock photos (Pexels / Unsplash / Pixabay)
+// and NEVER call Workers AI image generation.
+export const STOCK_ONLY_CATEGORIES = new Set(['pilates-workout-corners']);
+
 // Single source of truth for what each category is actually about.
 export const CATEGORY_CONSTRAINTS = {
   'closet-gym': 'the idea must specifically use part of a closet (a shelf, the rod, the floor, the door) — not just be small or apartment-friendly in general',
@@ -93,6 +99,7 @@ export const CATEGORY_CONSTRAINTS = {
   'no-drill-mounts': 'the idea must specifically be about a wall, door, or ceiling MOUNTING method that avoids drilling — not just any equipment that happens not to require drilling (a freestanding leg press, for example, was never going to be drilled into anything, so it does not belong here)',
   'foldable-equipment': 'the folding/collapsing mechanism must be the actual point of the idea, not incidental',
   'doorframe-bars': 'the idea must specifically involve a bar or attachment mounted in a doorframe or doorway',
+  'pilates-workout-corners': 'the idea must specifically be a compact, renter-safe home Pilates, yoga, toning, or low-impact workout corner setup or small gear kit for apartments (mat, fabric bands, ankle weights, Pilates ring or bar, slim dumbbells, walking pad) — NOT generic influencer physique advice, weight-loss claims, or commercial gym setups',
 };
 
 // Hard visual fail checks injected into blind Image QA per category.
@@ -103,4 +110,5 @@ export const CATEGORY_VISUAL_FAIL_RULES = {
   'no-drill-mounts': 'CRITICAL: Fail immediately if ANY screws, bolts, wall anchor plates, screwed-in steel flanges, ceiling brackets with holes, or permanent drilled hardware are visible. Also fail if a workout strap is merely looped onto a doorknob latch.',
   'foldable-equipment': 'Must clearly show an actual folding hinge, flat-folded profile, or collapsed gear resting cleanly. Fail if the frame looks like random abstract tubing, a stage truss, or an unfolded bulky machine.',
   'doorframe-bars': 'Must clearly show a horizontal bar mounted across the actual doorway opening/trim. Fail if it attaches to a doorknob, hovers mid-air, or has visible screws driven into the trim.',
+  'pilates-workout-corners': 'Must show a clean, realistic home/apartment Pilates, yoga, stretching, or compact toning corner/equipment (mat, light dumbbells, resistance bands, ankle weights, Pilates ring/ball, or walking pad). Fail if it shows a crowded commercial gym, heavy machines, unrelated selfie/mirror pose, or visible brand logos/watermarks.',
 };

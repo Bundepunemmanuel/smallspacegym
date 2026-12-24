@@ -6,7 +6,7 @@
 //  - Picks an optional reference_image_url from saved grounding results
 //  - Enforces style & no-numbers rules in code (regex post-check + 1 retry)
 
-import { STATUS } from '../config.js';
+import { STATUS, STOCK_ONLY_CATEGORIES } from '../config.js';
 import { webSearch, domainOf } from '../lib/search.js';
 import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { logRun } from '../lib/log.js';
@@ -34,13 +34,29 @@ const TITLE_EXAMPLES = [
 const BANNED_HYPE_RE = /\b(amazing|game[- ]changer|must[- ]have|revolutionary|ultimate|life[- ]changing|insane|incredible|unbelievable)\b/i;
 const SPECIFIC_NUMBER_RE = /(\$\s?\d+|\b\d+\s?(lb|lbs|pound|pounds|kg|kgs|inch|inches|in\.|cm|mm|ft|feet|foot|minutes?|mins?|hours?|hrs?|seconds?|secs?)\b)/i;
 
-export async function runWriter(env, { batchSize = 6 } = {}) {
-  const { results: pending } = await env.DB
+export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {}) {
+  const stockList = Array.from(STOCK_ONLY_CATEGORIES);
+  const placeholders = stockList.map(() => '?').join(',');
+
+  const { results: aiPending } = await env.DB
     .prepare(
-      `SELECT id, category_slug, keyword, grounding_json FROM topics WHERE status = ? ORDER BY id ASC LIMIT ?`
+      `SELECT id, category_slug, keyword, grounding_json FROM topics
+       WHERE status = ? AND category_slug NOT IN (${placeholders})
+       ORDER BY id ASC LIMIT ?`
     )
-    .bind(STATUS.VIABLE, batchSize)
+    .bind(STATUS.VIABLE, ...stockList, maxAiPerRun)
     .all();
+
+  const { results: stockPending } = await env.DB
+    .prepare(
+      `SELECT id, category_slug, keyword, grounding_json FROM topics
+       WHERE status = ? AND category_slug IN (${placeholders})
+       ORDER BY id ASC LIMIT ?`
+    )
+    .bind(STATUS.VIABLE, ...stockList, maxStockPerRun)
+    .all();
+
+  const pending = [...(aiPending || []), ...(stockPending || [])];
 
   const summary = [];
 

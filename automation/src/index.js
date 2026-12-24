@@ -54,6 +54,9 @@ export default {
             GROQ_API_KEY: Boolean(env.GROQ_API_KEY),
             GEMINI_API_KEY: Boolean(env.GEMINI_API_KEY),
             SESSION_SECRET: Boolean(env.SESSION_SECRET),
+            PEXELS_API_KEY: Boolean(env.PEXELS_API_KEY),
+            UNSPLASH_ACCESS_KEY: Boolean(env.UNSPLASH_ACCESS_KEY),
+            PIXABAY_API_KEY: Boolean(env.PIXABAY_API_KEY),
           },
         });
       } catch (err) {
@@ -264,21 +267,15 @@ export default {
   async scheduled(event, env) {
     const cron = event.cron;
     const stepsBySchedule = {
-      '0 13 * * *': ['topic_scout', () => runTopicScout(env)],
-      '15 13 * * *': ['viability_checker', () => runViabilityChecker(env)],
-      '30 13 * * *': [
-        'writer_and_image_generator',
+      '0 9 * * *': ['topic_scout', () => runTopicScout(env)],
+      '0 10,14,18,22 * * *': ['viability_checker_wave', () => runViabilityChecker(env, { maxAiPerRun: 2, maxStockPerRun: 1 })],
+      '10 10,14,18,22 * * *': ['writer_wave', () => runWriter(env, { maxAiPerRun: 2, maxStockPerRun: 1 })],
+      '20 10,14,18,22 * * *': ['image_generator_wave', () => runImageGenerator(env, { maxAiPerRun: 2, maxStockPerRun: 1 })],
+      '35 10,14,18,22 * * *': [
+        'image_qa_and_assembler_wave',
         async () => {
-          const writerResult = await runWriter(env);
-          const imageResult = await runImageGenerator(env);
-          return { writer: writerResult, image_generator: imageResult };
-        },
-      ],
-      '45 13 * * *': [
-        'image_qa_and_assembler',
-        async () => {
-          const qaResult = await runImageQA(env);
-          const assemblerResult = await runAssembler(env);
+          const qaResult = await runImageQA(env, { batchSize: 3 });
+          const assemblerResult = await runAssembler(env, { batchSize: 3 });
           return { image_qa: qaResult, assembler: assemblerResult };
         },
       ],
@@ -363,7 +360,7 @@ function renderDashboardPage() {
     <button class="action" onclick="runAction('/run/topic-scout', this)">Run Topic Scout</button>
     <button class="action" onclick="runAction('/run/viability-checker', this)">Run Viability Checker</button>
     <button class="action" onclick="runAction('/run/writer', this)">Run Writer</button>
-    <button class="action" onclick="runAction('/run/image-generator', this)">Run Image Generator (FLUX.2)</button>
+    <button class="action" onclick="runAction('/run/image-generator', this)">Run Image Generator (FLUX.2 / Stock)</button>
     <button class="action" onclick="runAction('/run/image-qa', this)">Run Image QA (blind)</button>
     <button class="action" onclick="runAction('/run/assembler', this)">Run Assembler (publishes live)</button>
   </div>

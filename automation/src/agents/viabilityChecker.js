@@ -6,7 +6,7 @@
 //  - Fails closed if reality web search returns zero results
 //  - Tracks errors via recordTopicError so repeated failures surface in Review Queue
 
-import { STATUS, CATEGORY_CONSTRAINTS } from '../config.js';
+import { STATUS, STOCK_ONLY_CATEGORIES, CATEGORY_CONSTRAINTS } from '../config.js';
 import { webSearch, domainOf } from '../lib/search.js';
 import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { logRun } from '../lib/log.js';
@@ -17,11 +17,29 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function runViabilityChecker(env, { batchSize = 6 } = {}) {
-  const { results: pending } = await env.DB
-    .prepare(`SELECT id, category_slug, keyword FROM topics WHERE status = ? ORDER BY id ASC LIMIT ?`)
-    .bind(STATUS.PROPOSED, batchSize)
+export async function runViabilityChecker(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {}) {
+  const stockList = Array.from(STOCK_ONLY_CATEGORIES);
+  const placeholders = stockList.map(() => '?').join(',');
+
+  const { results: aiPending } = await env.DB
+    .prepare(
+      `SELECT id, category_slug, keyword FROM topics
+       WHERE status = ? AND category_slug NOT IN (${placeholders})
+       ORDER BY id ASC LIMIT ?`
+    )
+    .bind(STATUS.PROPOSED, ...stockList, maxAiPerRun)
     .all();
+
+  const { results: stockPending } = await env.DB
+    .prepare(
+      `SELECT id, category_slug, keyword FROM topics
+       WHERE status = ? AND category_slug IN (${placeholders})
+       ORDER BY id ASC LIMIT ?`
+    )
+    .bind(STATUS.PROPOSED, ...stockList, maxStockPerRun)
+    .all();
+
+  const pending = [...(aiPending || []), ...(stockPending || [])];
 
   const summary = [];
 

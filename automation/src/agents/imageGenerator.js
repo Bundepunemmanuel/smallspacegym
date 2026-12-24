@@ -12,6 +12,9 @@
 
 import {
   STATUS,
+  STOCK_ONLY_CATEGORIES,
+  DAILY_AI_BOARD_CAP,
+  DAILY_STOCK_BOARD_CAP,
   MODEL_IMAGE_PRIMARY,
   MODEL_IMAGE_FALLBACK,
   IMAGE_GEN_WIDTH,
@@ -22,10 +25,12 @@ import {
 import { askGeminiForJSON } from '../lib/gemini.js';
 import { logRun } from '../lib/log.js';
 import { saveImage } from '../lib/storage.js';
+import { searchStockPhotos, downloadAndFormatStockPin } from '../lib/stockPhotos.js';
 import {
   estimateImageNeurons,
   canAffordNeurons,
   recordNeurons,
+  enqueueForReview,
   recordTopicError,
 } from '../lib/usage.js';
 import { PhotonImage, resize, crop, SamplingFilter } from '@cf-wasm/photon/workerd';
@@ -69,23 +74,109 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function runImageGenerator(env, { batchSize = 6, useDevFallback = false } = {}) {
-  const { results: pending } = await env.DB
+async function getTodayBoardCounts(env) {
+  const stockList = Array.from(STOCK_ONLY_CATEGORIES);
+  const placeholders = stockList.map(() => '?').join(',');
+
+  // Count both published today AND already in-flight past image gen so multi-wave
+  // runs don't over-produce past the 6 AI / 2 stock daily targets.
+  const pubRow = await env.DB
     .prepare(
-      `SELECT t.id, t.category_slug, t.title, pc.body_html, pc.visual_spec,
-              pc.reference_image_url, pc.qa_attempts, pc.image_attempts
-       FROM topics t JOIN page_content pc ON pc.topic_id = t.id
-       WHERE t.status = ? ORDER BY t.id ASC LIMIT ?`
+      `SELECT
+         SUM(CASE WHEN t.category_slug IN (${placeholders}) THEN 1 ELSE 0 END) AS stock_pub,
+         SUM(CASE WHEN t.category_slug NOT IN (${placeholders}) THEN 1 ELSE 0 END) AS ai_pub
+       FROM published_pages pp
+       JOIN topics t ON t.id = pp.topic_id
+       WHERE date(pp.published_at) = date('now')`
     )
-    .bind(STATUS.WRITTEN, batchSize)
-    .all();
+    .bind(...stockList, ...stockList)
+    .first();
+
+  const inflightRow = await env.DB
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN category_slug IN (${placeholders}) THEN 1 ELSE 0 END) AS stock_inflight,
+         SUM(CASE WHEN category_slug NOT IN (${placeholders}) THEN 1 ELSE 0 END) AS ai_inflight
+       FROM topics
+       WHERE status IN (?, ?, ?)`
+    )
+    .bind(...stockList, ...stockList, STATUS.QA_PENDING, STATUS.APPROVED, STATUS.QUEUED_FOR_REVIEW)
+    .first();
+
+  return {
+    stockUsed: Number(pubRow?.stock_pub || 0) + Number(inflightRow?.stock_inflight || 0),
+    aiUsed: Number(pubRow?.ai_pub || 0) + Number(inflightRow?.ai_inflight || 0),
+  };
+}
+
+export async function runImageGenerator(
+  env,
+  { maxAiPerRun = 2, maxStockPerRun = 1, useDevFallback = false } = {}
+) {
+  const { stockUsed, aiUsed } = await getTodayBoardCounts(env);
+  const aiQuota = Math.max(0, Math.min(maxAiPerRun, DAILY_AI_BOARD_CAP - aiUsed));
+  const stockQuota = Math.max(0, Math.min(maxStockPerRun, DAILY_STOCK_BOARD_CAP - stockUsed));
+
+  const stockList = Array.from(STOCK_ONLY_CATEGORIES);
+  const placeholders = stockList.map(() => '?').join(',');
+
+  const pending = [];
+
+  if (aiQuota > 0) {
+    const { results: aiPending } = await env.DB
+      .prepare(
+        `SELECT t.id, t.category_slug, t.title, pc.body_html, pc.visual_spec,
+                pc.reference_image_url, pc.qa_attempts, pc.image_attempts
+         FROM topics t JOIN page_content pc ON pc.topic_id = t.id
+         WHERE t.status = ? AND t.category_slug NOT IN (${placeholders})
+         ORDER BY t.id ASC LIMIT ?`
+      )
+      .bind(STATUS.WRITTEN, ...stockList, aiQuota)
+      .all();
+    pending.push(...(aiPending || []));
+  }
+
+  if (stockQuota > 0) {
+    const { results: stockPending } = await env.DB
+      .prepare(
+        `SELECT t.id, t.category_slug, t.title, pc.body_html, pc.visual_spec,
+                pc.reference_image_url, pc.qa_attempts, pc.image_attempts
+         FROM topics t JOIN page_content pc ON pc.topic_id = t.id
+         WHERE t.status = ? AND t.category_slug IN (${placeholders})
+         ORDER BY t.id ASC LIMIT ?`
+      )
+      .bind(STATUS.WRITTEN, ...stockList, stockQuota)
+      .all();
+    pending.push(...(stockPending || []));
+  }
+
+  if (!pending.length) {
+    return [{
+      info: `Nothing to generate this wave. Daily progress: AI ${aiUsed}/${DAILY_AI_BOARD_CAP}, Stock ${stockUsed}/${DAILY_STOCK_BOARD_CAP}.`,
+    }];
+  }
 
   const summary = [];
+  let aiBudgetExhausted = false;
 
   for (const topic of pending) {
+    const isStock = STOCK_ONLY_CATEGORIES.has(topic.category_slug);
+    if (!isStock && aiBudgetExhausted) {
+      summary.push({
+        id: topic.id,
+        title: topic.title,
+        skipped: 'daily_neuron_budget_exhausted',
+      });
+      continue;
+    }
+
     try {
-      const result = await generateOne(env, topic, { useDevFallback });
+      const result = isStock
+        ? await selectStockPhotoForTopic(env, topic)
+        : await generateOne(env, topic, { useDevFallback });
+
       if (result.skippedBudget) {
+        aiBudgetExhausted = true;
         summary.push({
           id: topic.id,
           title: topic.title,
@@ -93,7 +184,19 @@ export async function runImageGenerator(env, { batchSize = 6, useDevFallback = f
           needed_neurons: result.neededNeurons,
         });
         await logRun(env, 'image_generator', topic.id, 'ok', 'skipped: daily Neuron budget reached');
-        break; // don't spam remaining items once budget is hit
+        continue; // keep processing stock-only topics (0 Neurons)
+      }
+
+      if (result.noStockMatch) {
+        summary.push({
+          id: topic.id,
+          title: topic.title,
+          skipped: 'no_stock_photo_found_flagged_for_review',
+          providers: result.providers,
+          errors: result.errors,
+        });
+        await logRun(env, 'image_generator', topic.id, 'ok', 'stock-only: no unused matching photo — queued for manual check');
+        continue;
       }
 
       summary.push({
@@ -171,6 +274,125 @@ async function pickModelAndBudget(env, topic, hasRefImage, { useDevFallback = fa
     return { model: MODEL_IMAGE_PRIMARY, neurons: primaryCost, afford: true };
   }
   return { model: MODEL_IMAGE_PRIMARY, neurons: primaryCost, afford: false };
+}
+
+async function getUsedStockUrls(env) {
+  const { results } = await env.DB
+    .prepare(`SELECT stock_photo_url FROM page_content WHERE stock_photo_url IS NOT NULL AND stock_photo_url != ''`)
+    .all();
+  return new Set((results || []).map((r) => r.stock_photo_url));
+}
+
+// Stock-only photo path for boards in STOCK_ONLY_CATEGORIES.
+// Strictly NEVER calls env.AI.run() / FLUX.2.
+async function selectStockPhotoForTopic(env, topic) {
+  const usedUrls = await getUsedStockUrls(env);
+
+  let searchQuery = `${topic.title} home workout`.slice(0, 80);
+  try {
+    const queryResult = await askGeminiForJSON(
+      env.GEMINI_API_KEY,
+      `Write 1 short stock-photo search query (3 to 6 concrete nouns, no fluff) to find a real vertical photo for a free stock library (Pexels / Unsplash / Pixabay) matching this small-space home Pilates/workout article.
+
+Title: "${topic.title}"
+Visual spec: ${topic.visual_spec || '(none)'}
+
+Examples: "home pilates mat dumbbells corner", "woman yoga mat small bedroom", "resistance bands ankle weights home"
+Respond ONLY with JSON: {"query": "..."}`
+    );
+    if (typeof queryResult.query === 'string' && queryResult.query.trim().length >= 5) {
+      searchQuery = queryResult.query.trim().slice(0, 80);
+    }
+  } catch {
+    // Keep deterministic keyword fallback query
+  }
+
+  const { candidates, providers, errors } = await searchStockPhotos(env, searchQuery, {
+    perPage: 10,
+    excludedUrls: usedUrls,
+  });
+
+  // Fallback broader query if the first returned nothing usable
+  let pool = candidates;
+  if (!pool.length) {
+    const broader = await searchStockPhotos(env, 'home pilates mat workout apartment', {
+      perPage: 10,
+      excludedUrls: usedUrls,
+    });
+    pool = broader.candidates;
+    errors.push(...broader.errors);
+  }
+
+  if (!pool.length) {
+    await env.DB
+      .prepare(`UPDATE topics SET status = ?, last_error = ?, updated_at = datetime('now') WHERE id = ?`)
+      .bind(
+        STATUS.NEEDS_MANUAL_CHECK,
+        `Stock-only board: no unused photo matched "${searchQuery}" (${errors.join('; ') || '0 results'})`,
+        topic.id
+      )
+      .run();
+    await enqueueForReview(env, topic.id);
+    return { noStockMatch: true, providers, errors };
+  }
+
+  // Pick candidate based on retry count so QA retries always try a fresh photo
+  const attemptIdx = Number(topic.image_attempts || 0);
+  const ordered = attemptIdx < pool.length
+    ? pool.slice(attemptIdx).concat(pool.slice(0, attemptIdx))
+    : pool;
+
+  let chosen = null;
+  let outputBytes = null;
+  const downloadErrors = [];
+
+  for (const candidate of ordered.slice(0, 4)) {
+    try {
+      outputBytes = await downloadAndFormatStockPin(candidate);
+      chosen = candidate;
+      break;
+    } catch (err) {
+      downloadErrors.push(`${candidate.provider}#${candidate.id}: ${err.message}`);
+    }
+  }
+
+  if (!chosen || !outputBytes) {
+    throw new Error(`All stock photo downloads failed: ${downloadErrors.join('; ')}`);
+  }
+
+  const outputBase64 = uint8ArrayToBase64(outputBytes);
+  const sizeKb = Math.round(outputBytes.length / 1024);
+  const saved = await saveImage(env, topic.id, 'hero', outputBase64);
+  const modelTag = `stock:${chosen.provider}`;
+  const stockUrl = chosen.pageUrl || chosen.downloadUrl;
+
+  await env.DB
+    .prepare(
+      `UPDATE page_content
+       SET image_prompt = ?,
+           image_model = ?,
+           stock_photo_url = ?,
+           stock_credit = ?,
+           image_attempts = COALESCE(image_attempts, 0) + 1,
+           updated_at = datetime('now')
+       WHERE topic_id = ?`
+    )
+    .bind(`stock query: ${searchQuery}`, modelTag, stockUrl, chosen.credit, topic.id)
+    .run();
+
+  await env.DB
+    .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
+    .bind(STATUS.QA_PENDING, topic.id)
+    .run();
+
+  return {
+    imagePrompt: `stock query: ${searchQuery} (${chosen.credit})`,
+    sizeKb,
+    model: modelTag,
+    usedRefImage: false,
+    neurons: 0,
+    storage: saved.storage,
+  };
 }
 
 async function generateOne(env, topic, { useDevFallback = false } = {}) {

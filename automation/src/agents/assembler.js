@@ -50,7 +50,7 @@ export async function runAssembler(env, { batchSize = 10 } = {}) {
 
   const { results: pending } = await env.DB
     .prepare(
-      `SELECT t.id, t.title, t.category_slug, pc.body_html, pc.meta_description
+      `SELECT t.id, t.title, t.category_slug, pc.body_html, pc.meta_description, pc.stock_credit
        FROM topics t JOIN page_content pc ON pc.topic_id = t.id
        WHERE t.status = ? ORDER BY t.id ASC LIMIT ?`
     )
@@ -170,6 +170,7 @@ async function assembleOne(env, topic) {
     imageFileName: heroImageFileName,
     flagshipPath,
     categoryName: category.name,
+    stockCredit: topic.stock_credit || null,
   });
 
   // Step 5 — Commit clean hero image, separate pin image, and page HTML
@@ -405,7 +406,10 @@ async function renderPinImageWithCaption(heroImageBase64, lines) {
   return uint8ArrayToBase64(jpegBytes);
 }
 
-function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileName, flagshipPath, categoryName }) {
+function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileName, flagshipPath, categoryName, stockCredit }) {
+  const creditHtml = stockCredit
+    ? `\n  <p class="disclosure-note" style="text-align:center">Photo: ${escapeHtml(stockCredit)}</p>`
+    : '';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -426,7 +430,7 @@ function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileNam
 
 <div class="wrap">
   <h1 style="margin-top:34px">${escapeHtml(title)}</h1>
-  <img src="../images/${imageFileName}" alt="${escapeHtml(altText || title)}" class="hero-img">
+  <img src="../images/${imageFileName}" alt="${escapeHtml(altText || title)}" class="hero-img">${creditHtml}
 
   ${bodyHtml}
 
