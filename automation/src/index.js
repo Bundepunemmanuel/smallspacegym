@@ -534,7 +534,7 @@ function renderReviewQueue(items) {
       badge = '<span style="color:#080;font-weight:bold">Blind QA passed</span>';
     }
     html += '<div style="border:1px solid #ddd;border-radius:8px;padding:12px;margin-bottom:16px">';
-    html += '<img src="/image/' + item.id + '" style="width:100%;max-width:300px;border-radius:6px;display:block;margin-bottom:8px" onerror="this.style.display=\'none\'">';
+    html += '<img class="review-img" src="/image/' + item.id + '" style="width:100%;max-width:300px;border-radius:6px;display:block;margin-bottom:8px">';
     if (item.pin_title) {
       html += '<p style="font-size:12px;margin:0 0 6px"><a href="/pin-image/' + item.id + '" target="_blank" rel="noopener">Preview pin graphic</a></p>';
     }
@@ -567,6 +567,11 @@ function renderReviewQueue(items) {
     html += '</div></div>';
   });
   resultsDiv.innerHTML = html;
+  resultsDiv.querySelectorAll('img.review-img').forEach(function (img) {
+    img.addEventListener('error', function () {
+      img.style.display = 'none';
+    });
+  });
 }
 
 async function decideReview(topicId, decision) {
@@ -579,7 +584,8 @@ async function decideReview(topicId, decision) {
     });
     loadReviewQueue();
   } catch (err) {
-    console.error('Failed to save decision:', err.message);
+    var resultsDiv = document.getElementById('results');
+    resultsDiv.innerHTML = '<p class="err">Failed to save decision: ' + escapeHtml(err.message) + '</p>' + resultsDiv.innerHTML;
   }
 }
 
