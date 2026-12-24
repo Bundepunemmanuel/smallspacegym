@@ -143,16 +143,57 @@ Inspect the pixels carefully and report every flaw.`;
 
   let outcome;
   if (verdict.pass) {
-    outcome = 'passed_queued_for_review';
-    await env.DB
-      .prepare(`UPDATE page_content SET image_qa_notes = ?, updated_at = datetime('now') WHERE topic_id = ?`)
-      .bind(`PASSED (blind): ${verdict.reason}`, topic.id)
-      .run();
-    await env.DB
-      .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
-      .bind(STATUS.QUEUED_FOR_REVIEW, topic.id)
-      .run();
-    await enqueueForReview(env, topic.id);
+    const autoApprove = String(env.AUTO_APPROVE_QA_PASSED || 'false').toLowerCase() === 'true';
+
+    if (autoApprove) {
+      // Hands-free safety gate: require independent Gemini blind confirmation
+      // before auto-approving to publish without a human click.
+      let geminiVerdict = null;
+      let geminiError = null;
+      try {
+        geminiVerdict = await getGeminiSecondOpinion(env, systemPrompt, userText, imageBase64);
+      } catch (err) {
+        geminiError = err.message;
+      }
+
+      if (geminiVerdict && geminiVerdict.pass) {
+        outcome = 'passed_auto_approved';
+        await env.DB
+          .prepare(`UPDATE page_content SET image_qa_notes = ?, updated_at = datetime('now') WHERE topic_id = ?`)
+          .bind(`AUTO-APPROVED (Groq + Gemini blind pass): ${verdict.reason}`, topic.id)
+          .run();
+        await env.DB
+          .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
+          .bind(STATUS.APPROVED, topic.id)
+          .run();
+      } else {
+        outcome = geminiError ? 'passed_groq_gemini_unavailable_queued' : 'disputed_flagged_for_human';
+        const status = geminiError ? STATUS.QUEUED_FOR_REVIEW : STATUS.QA_DISPUTED;
+        const note = geminiError
+          ? `GROQ PASSED, GEMINI UNAVAILABLE (${geminiError}) — queued for review.`
+          : `GROQ PASSED, GEMINI FAILED: ${geminiVerdict.issues.join('; ')} — ${geminiVerdict.reason}`;
+        await env.DB
+          .prepare(`UPDATE page_content SET image_qa_notes = ?, updated_at = datetime('now') WHERE topic_id = ?`)
+          .bind(note, topic.id)
+          .run();
+        await env.DB
+          .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
+          .bind(status, topic.id)
+          .run();
+        await enqueueForReview(env, topic.id);
+      }
+    } else {
+      outcome = 'passed_queued_for_review';
+      await env.DB
+        .prepare(`UPDATE page_content SET image_qa_notes = ?, updated_at = datetime('now') WHERE topic_id = ?`)
+        .bind(`PASSED (blind): ${verdict.reason}`, topic.id)
+        .run();
+      await env.DB
+        .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
+        .bind(STATUS.QUEUED_FOR_REVIEW, topic.id)
+        .run();
+      await enqueueForReview(env, topic.id);
+    }
   } else {
     const newAttempts = (topic.qa_attempts || 0) + 1;
     await env.DB
@@ -164,7 +205,7 @@ Inspect the pixels carefully and report every flaw.`;
       outcome = 'failed_retrying';
       await env.DB
         .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
-        .bind(STATUS.WRITTEN, topic.id) // back to Image Generator (will upgrade to flux-2-dev if budget allows)
+        .bind(STATUS.WRITTEN, topic.id) // back to Image Generator (klein-9b by default; flux-2-dev only if requested)
         .run();
     } else {
       let geminiVerdict = null;

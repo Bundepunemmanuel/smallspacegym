@@ -95,7 +95,10 @@ export default {
     if (agentRoutes[url.pathname]) {
       if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
       try {
-        const summary = await agentRoutes[url.pathname](env);
+        const opts = url.pathname === '/run/image-generator' && url.searchParams.get('model') === 'dev'
+          ? { useDevFallback: true }
+          : undefined;
+        const summary = await agentRoutes[url.pathname](env, opts);
         return Response.json({ ok: true, summary });
       } catch (err) {
         return Response.json({ ok: false, error: err.message }, { status: 500 });
@@ -494,12 +497,26 @@ function renderResult(data) {
   return html;
 }
 
+async function fetchJsonSafe(url, options) {
+  var res = await fetch(url, Object.assign({ credentials: 'same-origin' }, options || {}));
+  if (res.status === 401) {
+    throw new Error('Unauthorized (session expired or cookie changed) — refresh this page and log in again.');
+  }
+  var text = await res.text();
+  var data;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    throw new Error('HTTP ' + res.status + ': ' + text.slice(0, 200));
+  }
+  return data;
+}
+
 async function loadReviewQueue() {
   var resultsDiv = document.getElementById('results');
   resultsDiv.innerHTML = '<p>Loading review queue…</p>';
   try {
-    var res = await fetch('/review-queue', { credentials: 'same-origin' });
-    var data = await res.json();
+    var data = await fetchJsonSafe('/review-queue');
     if (data.error) {
       resultsDiv.innerHTML = '<p class="err">Error: ' + escapeHtml(data.error) + '</p>';
       return;
@@ -576,12 +593,12 @@ function renderReviewQueue(items) {
 
 async function decideReview(topicId, decision) {
   try {
-    await fetch('/review-queue/decide', {
+    var data = await fetchJsonSafe('/review-queue/decide', {
       method: 'POST',
-      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ topic_id: Number(topicId), decision: decision }),
     });
+    if (data.error) throw new Error(data.error);
     loadReviewQueue();
   } catch (err) {
     var resultsDiv = document.getElementById('results');
@@ -602,8 +619,7 @@ async function runAction(url, btn) {
   resultsDiv.innerHTML = '<p>Running…</p>';
   btn.disabled = true;
   try {
-    var res = await fetch(url, { credentials: 'same-origin' });
-    var data = await res.json();
+    var data = await fetchJsonSafe(url);
     resultsDiv.innerHTML = renderResult(data);
   } catch (err) {
     resultsDiv.innerHTML = '<p class="err">Request failed: ' + escapeHtml(err.message) + '</p>';

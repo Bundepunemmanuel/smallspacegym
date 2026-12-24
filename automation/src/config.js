@@ -12,7 +12,7 @@ export const DAILY_POSTING_CAP = 8;
 
 // Cloudflare Workers AI free-tier budget (resets daily at 00:00 UTC)
 export const NEURON_DAILY_LIMIT = 10000;
-export const NEURON_SAFETY_MARGIN = 500;
+export const NEURON_SAFETY_MARGIN = 400;
 
 // Image generation models & sizing
 // Generate at 768x1152 (0.88 MP, exact 2:3 ratio, under 1 MP tier) then upscale

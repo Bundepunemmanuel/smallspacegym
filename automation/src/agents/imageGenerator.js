@@ -69,7 +69,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function runImageGenerator(env, { batchSize = 4 } = {}) {
+export async function runImageGenerator(env, { batchSize = 6, useDevFallback = false } = {}) {
   const { results: pending } = await env.DB
     .prepare(
       `SELECT t.id, t.category_slug, t.title, pc.body_html, pc.visual_spec,
@@ -84,7 +84,7 @@ export async function runImageGenerator(env, { batchSize = 4 } = {}) {
 
   for (const topic of pending) {
     try {
-      const result = await generateOne(env, topic);
+      const result = await generateOne(env, topic, { useDevFallback });
       if (result.skippedBudget) {
         summary.push({
           id: topic.id,
@@ -152,7 +152,7 @@ async function fetchReferenceImageBlob(url) {
   }
 }
 
-async function pickModelAndBudget(env, topic, hasRefImage) {
+async function pickModelAndBudget(env, topic, hasRefImage, { useDevFallback = false } = {}) {
   const isRetry = Number(topic.qa_attempts || 0) >= 1;
   const fallbackCost = estimateImageNeurons(MODEL_IMAGE_FALLBACK, IMAGE_GEN_WIDTH, IMAGE_GEN_HEIGHT, {
     steps: DEV_STEPS,
@@ -162,7 +162,9 @@ async function pickModelAndBudget(env, topic, hasRefImage) {
     hasRefImage,
   });
 
-  if (isRetry && (await canAffordNeurons(env, fallbackCost))) {
+  // Automated runs stay on flux-2-klein-9b so one retry never wipes out 3+ images
+  // of daily free Neurons. flux-2-dev only runs when explicitly requested.
+  if (useDevFallback && isRetry && (await canAffordNeurons(env, fallbackCost))) {
     return { model: MODEL_IMAGE_FALLBACK, neurons: fallbackCost, afford: true };
   }
   if (await canAffordNeurons(env, primaryCost)) {
@@ -171,13 +173,13 @@ async function pickModelAndBudget(env, topic, hasRefImage) {
   return { model: MODEL_IMAGE_PRIMARY, neurons: primaryCost, afford: false };
 }
 
-async function generateOne(env, topic) {
+async function generateOne(env, topic, { useDevFallback = false } = {}) {
   const fullBody = (topic.body_html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
   const visualSpec = (topic.visual_spec || '').trim();
   const refBlob = await fetchReferenceImageBlob(topic.reference_image_url);
   const usedRefImage = Boolean(refBlob);
 
-  const budget = await pickModelAndBudget(env, topic, usedRefImage);
+  const budget = await pickModelAndBudget(env, topic, usedRefImage, { useDevFallback });
   if (!budget.afford) {
     return { skippedBudget: true, neededNeurons: budget.neurons };
   }
