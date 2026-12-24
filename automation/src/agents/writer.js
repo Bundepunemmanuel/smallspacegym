@@ -1,37 +1,21 @@
 // Writer — Agent 3 of 7
-//
-// Takes a 'viable' topic (Topic Scout's raw keyword, approved by Viability
-// Checker) and produces the actual page: a real title (not the raw candidate
-// keyword — that's often stylized/elaborate, the title should read like the
-// site's real voice), 2-3 short paragraphs, and a meta description.
-//
-// Two things keep this from drifting into fiction:
-//  1. A fresh grounding search runs before writing, and the model is told to
-//     NEVER state a specific number (price, weight capacity, dimension, time
-//     estimate) even when the evidence contains one — a true number from one
-//     product/context can be misleading when reused for a different one (see
-//     the "300 lb" grab-bar-vs-pull-up-bar case). This is a deliberate
-//     decision to keep Writer's claims qualitative rather than build a
-//     separate claims-verification agent — it also matches the real site's
-//     established voice, which already avoids hard numbers almost entirely.
-//  2. The system prompt includes REAL paragraphs pulled from your actual
-//     flagship pages as voice reference, not a description of the voice —
-//     actual examples of the short, dry, concrete sentence style already
-//     established, so Writer matches it instead of guessing at "warm and
-//     practical" in the abstract.
+// Upgrades:
+//  - Reuses saved grounding_json from Viability Checker (fresh search only if empty)
+//  - Outputs a dedicated literal visual_spec (exact object shape, material, mount
+//    point, surroundings) so Image Generator never guesses from blog fluff
+//  - Picks an optional reference_image_url from saved grounding results
+//  - Enforces style & no-numbers rules in code (regex post-check + 1 retry)
 
 import { STATUS } from '../config.js';
 import { webSearch, domainOf } from '../lib/search.js';
-import { askGroqForJSON } from '../lib/groq.js';
+import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { logRun } from '../lib/log.js';
+import { recordTopicError } from '../lib/usage.js';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Real paragraphs from the live flagship pages — used as voice reference,
-// not filler. Short, declarative, concrete, dry clincher endings, no hype,
-// no exclamation marks, no false "I tested this" claims.
 const VOICE_EXAMPLES = [
   "Look at your closet right now. There's probably a few feet of dead space under that hanging rod — more than enough for a hook set, a small dumbbell rack, and a mat standing in the corner. No shelving, no permanent install, nothing your landlord would ever notice. Shut the door and it's gone.",
   "Screw-in bars are everywhere, they're cheap, and they're the worst thing you can put in a rented door frame — four holes you'll be patching before you move out. Tension-mounted bars hold your full body weight with pressure and padded end caps instead, no screws, and come down in seconds when you're done.",
@@ -47,10 +31,13 @@ const TITLE_EXAMPLES = [
   'The One Spec Most Listings Skip',
 ];
 
+const BANNED_HYPE_RE = /\b(amazing|game[- ]changer|must[- ]have|revolutionary|ultimate|life[- ]changing|insane|incredible|unbelievable)\b/i;
+const SPECIFIC_NUMBER_RE = /(\$\s?\d+|\b\d+\s?(lb|lbs|pound|pounds|kg|kgs|inch|inches|in\.|cm|mm|ft|feet|foot|minutes?|mins?|hours?|hrs?|seconds?|secs?)\b)/i;
+
 export async function runWriter(env, { batchSize = 6 } = {}) {
   const { results: pending } = await env.DB
     .prepare(
-      `SELECT id, category_slug, keyword FROM topics WHERE status = ? ORDER BY id ASC LIMIT ?`
+      `SELECT id, category_slug, keyword, grounding_json FROM topics WHERE status = ? ORDER BY id ASC LIMIT ?`
     )
     .bind(STATUS.VIABLE, batchSize)
     .all();
@@ -64,86 +51,147 @@ export async function runWriter(env, { batchSize = 6 } = {}) {
         id: topic.id,
         original_keyword: topic.keyword,
         title: result.title,
+        visual_spec: result.visualSpec,
+        reference_image_url: result.referenceImageUrl,
+        style_issues: result.styleIssues,
         meta_description: result.metaDescription,
         body_preview: result.bodyText.slice(0, 220) + (result.bodyText.length > 220 ? '…' : ''),
-        grounded_sources: result.groundingEvidence,
       });
       await logRun(env, 'writer', topic.id, 'ok', `wrote "${result.title}"`);
     } catch (err) {
-      summary.push({ id: topic.id, keyword: topic.keyword, error: err.message });
+      const stuck = await recordTopicError(env, topic.id, 'writer', err.message);
+      summary.push({ id: topic.id, keyword: topic.keyword, error: err.message, stuck });
       await logRun(env, 'writer', topic.id, 'error', err.message);
     }
-    await sleep(2000); // same Groq TPM courtesy as the other agents
+    await sleep(2000);
   }
 
   return summary;
 }
 
+function findStyleIssues(title, paragraphs) {
+  const issues = [];
+  const allText = `${title}\n${paragraphs.join('\n')}`;
+  if (allText.includes('!')) issues.push('contains exclamation mark');
+  const hype = allText.match(BANNED_HYPE_RE);
+  if (hype) issues.push(`contains banned hype word "${hype[0]}"`);
+  const num = allText.match(SPECIFIC_NUMBER_RE);
+  if (num) issues.push(`contains specific numeric spec/price "${num[0]}"`);
+  if (/\b(I tried|I tested|in my experience|I bought)\b/i.test(allText)) {
+    issues.push('contains false first-person testing claim');
+  }
+  return issues;
+}
+
+async function resolveGrounding(env, topic) {
+  if (topic.grounding_json) {
+    try {
+      const parsed = JSON.parse(topic.grounding_json);
+      if (Array.isArray(parsed.reality) && parsed.reality.length) {
+        return {
+          results: parsed.reality.map((r) => ({
+            title: r.title,
+            url: r.url,
+            highlight: r.snippet || '',
+            image: r.image || null,
+          })),
+          provider: parsed.reality_provider || 'cached',
+        };
+      }
+    } catch {
+      // fall through to fresh search
+    }
+  }
+  return webSearch(env, topic.keyword, 5, { includeImages: true });
+}
+
 async function writeOne(env, topic) {
-  // Grounding search — fresh, not reused from Viability Checker (that
-  // evidence isn't persisted), so Writer isn't working from memory of a
-  // verdict, it's working from real current evidence of its own.
-  const { results: groundingResults, provider } = await webSearch(env, topic.keyword, 5);
+  const { results: groundingResults, provider } = await resolveGrounding(env, topic);
   const groundingLines = groundingResults.length
     ? groundingResults
         .map((r, i) => `${i + 1}. [${domainOf(r.url)}] ${r.title} — ${(r.highlight || '').slice(0, 200)}`)
         .join('\n')
-    : '(no strong grounding results — write more generally, avoid inventing specifics)';
+    : '(no strong grounding results — keep descriptions honest and general)';
 
-  const systemPrompt = `You are the Writer for a Pinterest affiliate site about renter-safe, no-permanent-fixture small-space home gym setups. You turn a raw topic idea into an actual page.
+  // First HTTPS image URL found in grounding results (optional reference for FLUX.2)
+  const referenceImageUrl = groundingResults.find((r) => typeof r.image === 'string' && r.image.startsWith('https://'))?.image || null;
 
-VOICE — match this exactly, these are real examples from the live site, not a description to paraphrase from:
+  const systemPrompt = `You are the Writer for a Pinterest affiliate site about renter-safe, no-permanent-fixture small-space home gym setups.
+
+VOICE — match this exactly:
 ${VOICE_EXAMPLES.map((p, i) => `Example ${i + 1}: "${p}"`).join('\n\n')}
 
-Notice: short sentences, concrete and specific, second person ("your closet," "you'll be"), dry and confident rather than enthusiastic, no exclamation marks, no hype words (never "amazing," "game-changer," "must-have"), never a false claim of personal testing ("I tried this," "in my experience"), and most paragraphs land on a short, plain clincher sentence.
+Short declarative sentences, second person, dry and confident, NO exclamation marks, NO hype words ("amazing", "game-changer", "must-have", "ultimate"), NO false claims of personal testing ("I tried this"), NO specific dollar prices, weight capacities, exact dimensions, or time estimates.
 
-TITLE STYLE — match this, these are real titles from the live site:
-${TITLE_EXAMPLES.map((t) => `"${t}"`).join(', ')}
-Notice these are short and often observational rather than a literal product-spec restatement. Do NOT just copy the raw candidate keyword as the title — rewrite it into something that sounds like these examples.
+TITLE STYLE — match these: ${TITLE_EXAMPLES.map((t) => `"${t}"`).join(', ')}.
 
-NUMBERS — never state a specific weight capacity, price, exact dimension, or time estimate, even if the grounding evidence contains one. A number that's true for one specific product in one specific context (e.g. a grab bar rated for someone leaning their weight on it) can be misleading when reused for a different use case (e.g. a pull-up bar taking dynamic bodyweight load) — the same mechanism does not guarantee the same number applies. Stay qualitative instead, the same way the real voice examples above do: "holds your full body weight" not "holds 300 lb," "dials to any weight" not "up to 50 lb." This matches your established voice, which already avoids hard numbers almost entirely.
+ALSO REQUIRED — "visual_spec": write a 2-3 sentence LITERAL, plain physical description of what this exact gym product/setup looks like for a photographer:
+- Exact silhouette, material, color, and main components
+- Precisely how and where it rests or attaches (e.g., "black steel horizontal bar wedged horizontally between painted white door jambs with rubber end caps — NO screws or wall plates", "low matte-black fabric-lined rolling tray sitting directly beneath a wooden bed frame clearance")
+- Keep it 100% factual and concrete. NO decorative props (no water bottles, no towels, no books, no plants), NO blog prose, NO buzzwords.
 
-Write 2-3 short paragraphs (roughly matching the length of the voice examples above), one page title, and a meta description (under 160 characters, plain, no clickbait).
+Respond ONLY with JSON:
+{"title": "...", "paragraphs": ["...", "...", "..."], "meta_description": "...", "visual_spec": "..."}`;
 
-Respond ONLY with JSON: {"title": "...", "paragraphs": ["...", "...", "..."], "meta_description": "..."}`;
-
-  const userPrompt = `Category: ${topic.category_slug}
+  let userPrompt = `Category: ${topic.category_slug}
 Raw candidate idea: "${topic.keyword}"
 
-Grounding evidence (search provider: ${provider}):
+Grounding evidence (provider: ${provider}):
 ${groundingLines}`;
 
-  const written = await askGroqForJSON(env.GROQ_API_KEY, {
-    systemPrompt,
-    userPrompt,
-    temperature: 0.7,
-    maxTokens: 900,
-  });
+  let written;
+  let styleIssues = [];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    written = requirePlainObject(
+      await askGroqForJSON(env.GROQ_API_KEY, {
+        systemPrompt,
+        userPrompt,
+        temperature: attempt === 0 ? 0.65 : 0.4,
+        maxTokens: 1000,
+      }),
+      'Writer'
+    );
+
+    const candidateTitle = typeof written.title === 'string' && written.title.trim() ? written.title.trim() : topic.keyword;
+    const candidateParagraphs = Array.isArray(written.paragraphs)
+      ? written.paragraphs.filter((p) => typeof p === 'string' && p.trim())
+      : [];
+
+    if (!candidateParagraphs.length) {
+      throw new Error('Groq returned no usable paragraphs');
+    }
+
+    styleIssues = findStyleIssues(candidateTitle, candidateParagraphs);
+    if (!styleIssues.length) break;
+
+    userPrompt += `\n\nFIX THESE ISSUES from your previous draft: ${styleIssues.join('; ')}. Rewrite cleanly without them.`;
+  }
 
   const title = typeof written.title === 'string' && written.title.trim() ? written.title.trim() : topic.keyword;
-  const paragraphs = Array.isArray(written.paragraphs)
-    ? written.paragraphs.filter((p) => typeof p === 'string' && p.trim())
-    : [];
-  if (!paragraphs.length) {
-    throw new Error('Groq returned no usable paragraphs');
-  }
+  const paragraphs = written.paragraphs.filter((p) => typeof p === 'string' && p.trim());
   const metaDescription = typeof written.meta_description === 'string'
-    ? written.meta_description.trim().slice(0, 300)
+    ? written.meta_description.trim().slice(0, 160)
     : '';
+  const visualSpec = typeof written.visual_spec === 'string' && written.visual_spec.trim()
+    ? written.visual_spec.trim()
+    : `${topic.keyword} positioned clearly inside a clean, ordinary apartment space, plain unbranded finish.`;
 
   const bodyText = paragraphs.join(' ');
   const bodyHtml = paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n');
 
   await env.DB
     .prepare(
-      `INSERT INTO page_content (topic_id, body_html, meta_description, updated_at)
-       VALUES (?, ?, ?, datetime('now'))
+      `INSERT INTO page_content (topic_id, body_html, meta_description, visual_spec, reference_image_url, updated_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))
        ON CONFLICT(topic_id) DO UPDATE SET
          body_html = excluded.body_html,
          meta_description = excluded.meta_description,
+         visual_spec = excluded.visual_spec,
+         reference_image_url = COALESCE(excluded.reference_image_url, page_content.reference_image_url),
          updated_at = datetime('now')`
     )
-    .bind(topic.id, bodyHtml, metaDescription)
+    .bind(topic.id, bodyHtml, metaDescription, visualSpec, referenceImageUrl)
     .run();
 
   await env.DB
@@ -154,17 +202,15 @@ ${groundingLines}`;
   return {
     title,
     metaDescription,
+    visualSpec,
+    referenceImageUrl,
+    styleIssues,
     bodyText,
-    groundingEvidence: groundingResults.slice(0, 3).map((r) => ({
-      title: r.title || r.url,
-      url: r.url,
-      snippet: (r.highlight || '').slice(0, 200),
-    })),
   };
 }
 
 function escapeHtml(str) {
-  return str
+  return String(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

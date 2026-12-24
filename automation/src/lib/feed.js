@@ -1,17 +1,9 @@
-// RSS feed generation — one feed per board, per the handoff doc ("One feed
-// per board... Feed generation should read from D1's record of published
-// pages, not by crawling the live site — avoids a race condition where
-// Pinterest fetches a page before Vercel's deploy finishes").
-//
-// IMPORTANT: these routes must be PUBLIC, not behind the ops password —
-// Pinterest's crawler can't log into our dashboard. index.js must route
-// /feed/*.xml to this BEFORE the checkOpsPassword gate.
-//
-// Pinterest takes the image specifically from <media:content> (confirmed via
-// Pinterest's own RSS spec docs — not a generic <image> tag), so that's what
-// gets used here, with the real dimensions every image is generated at.
+// RSS feed generation — one feed per board.
+// Points <media:content> to the dedicated Pinterest pin graphic
+// (images/pins/{category}-{slug}.jpg), while article pages show the clean
+// uncaptioned hero photo (images/{category}-{slug}.jpg).
 
-import { SITE_BASE_URL } from '../config.js';
+import { SITE_BASE_URL, PIN_WIDTH, PIN_HEIGHT, derivePinImageFileName } from '../config.js';
 
 export async function renderFeedXml(env, boardSlug) {
   const category = await env.DB
@@ -20,7 +12,7 @@ export async function renderFeedXml(env, boardSlug) {
     .first();
 
   if (!category) {
-    return null; // caller returns 404
+    return null;
   }
 
   const { results: items } = await env.DB
@@ -38,13 +30,13 @@ export async function renderFeedXml(env, boardSlug) {
 
   const itemsXml = items
     .map((item) => {
-      const imageUrl = `${SITE_BASE_URL}/images/${deriveImageFileName(item.file_path)}`;
+      const pinImageUrl = `${SITE_BASE_URL}/images/pins/${derivePinImageFileName(item.file_path)}`;
       const pubDate = new Date(item.published_at.replace(' ', 'T') + 'Z').toUTCString();
       return `  <item>
     <title>${escapeXml(item.title)}</title>
     <link>${escapeXml(item.url)}</link>
     <description>${escapeXml(item.pin_description || item.meta_description || '')}</description>
-    <media:content url="${escapeXml(imageUrl)}" medium="image" width="1000" height="1500" />
+    <media:content url="${escapeXml(pinImageUrl)}" medium="image" width="${PIN_WIDTH}" height="${PIN_HEIGHT}" />
     <guid isPermaLink="true">${escapeXml(item.url)}</guid>
     <pubDate>${pubDate}</pubDate>
   </item>`;
@@ -60,15 +52,6 @@ export async function renderFeedXml(env, boardSlug) {
 ${itemsXml}
 </channel>
 </rss>`;
-}
-
-// file_path is "{category_slug}/{slug}.html" — image was committed to
-// "images/{category_slug}-{slug}.jpg" by Assembler. Recomputed the same way
-// here rather than needing a separate stored column for it.
-function deriveImageFileName(filePath) {
-  const [categorySlug, htmlFileName] = filePath.split('/');
-  const slug = htmlFileName.replace('.html', '');
-  return `${categorySlug}-${slug}.jpg`;
 }
 
 function escapeXml(str) {

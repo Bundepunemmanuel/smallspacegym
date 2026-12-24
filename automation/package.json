@@ -6,6 +6,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "db:schema": "wrangler d1 execute smallspacegym --remote --file=./schema.sql",
+    "db:migrate": "wrangler d1 execute smallspacegym --remote --file=./migrations/001_bulletproof_pipeline.sql",
     "db:seed": "wrangler d1 execute smallspacegym --remote --file=./seed.sql",
     "db:check": "wrangler d1 execute smallspacegym --remote --command=\"SELECT slug, validated FROM categories;\""
   },

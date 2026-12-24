@@ -1,37 +1,17 @@
 // Viability Checker — Agent 2 of 7
-//
-// Exists because of a specific real mistake: "closet corner gym" was approved
-// despite zero real search demand, while "closet gym" (a similar-sounding
-// phrase) had real demand. A narrow, on-topic-sounding phrase is not proof
-// anyone searches for it — this agent exists to catch that per idea, not to
-// assume it.
-//
-// Three things get checked SEPARATELY, each against the right kind of
-// evidence — mixing these up was the source of every false positive/negative
-// so far:
-//  A. CATEGORY FIT — does this genuinely match the category's constraint.
-//  B. REALITY — does this specific setup actually exist / physically work.
-//     Checked via a plain, non-stylized product search (productSearchQuery),
-//     NOT the exact decorative title — a real "Underbed Rolling Dumbbell
-//     Storage Rack" listing doesn't use Topic Scout's exact wording, so
-//     searching the literal title here was producing false "not real"
-//     rejections of genuinely real products.
-//  C. DEMAND — does the underlying concept show real search interest.
-//     Checked via autocomplete on a short distilled concept, not the title.
-//  D. SATURATION — is this exact execution already thoroughly covered.
-//     This is the ONE check that correctly uses the exact, literal title,
-//     because saturation is specifically about whether THIS precise phrasing
-//     already has strong competing pages.
-//
-// The actual evidence behind B and D (real titles/URLs/snippets, not just a
-// verdict) is returned in the summary so a person can tap through and check
-// it themselves in 10 seconds, rather than having to trust the verdict blind.
+// Upgrades:
+//  - Persists grounding_json (reality + saturation evidence & image URLs) into D1
+//    so Writer and Image Generator reuse real evidence instead of discarding it
+//  - Fails closed to STATUS.NEEDS_MANUAL_CHECK (never silently defaults to VIABLE)
+//  - Fails closed if reality web search returns zero results
+//  - Tracks errors via recordTopicError so repeated failures surface in Review Queue
 
 import { STATUS, CATEGORY_CONSTRAINTS } from '../config.js';
 import { webSearch, domainOf } from '../lib/search.js';
-import { askGroqForJSON } from '../lib/groq.js';
+import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { logRun } from '../lib/log.js';
 import { getAutocompleteSuggestions } from '../lib/autocomplete.js';
+import { enqueueForReview, recordTopicError } from '../lib/usage.js';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,40 +40,40 @@ export async function runViabilityChecker(env, { batchSize = 6 } = {}) {
       });
       await logRun(env, 'viability_checker', topic.id, 'ok', `${result.status}: ${result.reason}`);
     } catch (err) {
-      summary.push({ id: topic.id, keyword: topic.keyword, error: err.message });
+      const stuck = await recordTopicError(env, topic.id, 'viability_checker', err.message);
+      summary.push({ id: topic.id, keyword: topic.keyword, error: err.message, stuck });
       await logRun(env, 'viability_checker', topic.id, 'error', err.message);
     }
-    // Spread calls across the minute — Groq's free-tier TPM cap is shared
-    // across every call this agent makes.
     await sleep(2500);
   }
 
   return summary;
 }
 
-function toEvidence(results, limit = 3) {
+function toEvidence(results, limit = 4) {
   return results.slice(0, limit).map((r) => ({
     title: r.title || r.url,
     url: r.url,
-    snippet: (r.highlight || '').slice(0, 200),
+    snippet: (r.highlight || '').slice(0, 220),
+    image: r.image || null,
   }));
 }
 
 async function checkOne(env, topic) {
-  // Step 1 — distill TWO things in one Groq call: the short demand-check
-  // concept, and a plain product-search query for the reality check (not the
-  // same thing — the reality query needs to be specific enough to find the
-  // actual product type, the demand concept needs to be generic enough to
-  // match how people actually search).
-  const conceptResult = await askGroqForJSON(env.GROQ_API_KEY, {
-    systemPrompt: `From a specific page-title idea, extract TWO different search phrases:
+  // Step 1 — extract demand concept + plain product search query
+  const conceptResult = requirePlainObject(
+    await askGroqForJSON(env.GROQ_API_KEY, {
+      systemPrompt: `From a specific page-title idea, extract TWO different search phrases:
 1. "search_concept" — the short, natural phrase a real person would type into Pinterest/Google for the underlying problem (2-5 words, lowercase, no branding).
-2. "product_search_query" — a plain, non-stylized phrase someone would use to find whether this SPECIFIC type of product actually exists for sale (e.g. "underbed dumbbell rack with wheels", not the full decorative title). This should be specific enough to distinguish this product type from a generic version, but written the way a real product listing or review would phrase it, not the way a Pinterest page title would.
+2. "product_search_query" — a plain, non-stylized phrase someone would use to find whether this SPECIFIC type of product actually exists for sale (e.g. "underbed dumbbell rack with wheels", not the full decorative title).
 Respond ONLY with JSON: {"search_concept": "...", "product_search_query": "..."}`,
-    userPrompt: `Topic: "${topic.keyword}"\nCategory: ${topic.category_slug}`,
-    temperature: 0.3,
-    maxTokens: 200,
-  });
+      userPrompt: `Topic: "${topic.keyword}"\nCategory: ${topic.category_slug}`,
+      temperature: 0.2,
+      maxTokens: 300,
+    }),
+    'Viability concept extraction'
+  );
+
   const searchConcept = typeof conceptResult.search_concept === 'string' && conceptResult.search_concept.trim()
     ? conceptResult.search_concept.trim()
     : topic.keyword;
@@ -101,7 +81,7 @@ Respond ONLY with JSON: {"search_concept": "...", "product_search_query": "..."}
     ? conceptResult.product_search_query.trim()
     : topic.keyword;
 
-  // Step 2 — best-effort autocomplete signal for the DISTILLED CONCEPT.
+  // Step 2 — best-effort autocomplete signal
   const autocomplete = await getAutocompleteSuggestions(searchConcept);
   const autocompleteInfo = autocomplete.blocked
     ? { status: 'blocked_or_unavailable', suggestions: [] }
@@ -115,84 +95,133 @@ Respond ONLY with JSON: {"search_concept": "...", "product_search_query": "..."}
       ? autocompleteInfo.suggestions.join(', ')
       : 'endpoint reachable but returned nothing for this concept';
 
-  // Step 3a — REALITY evidence: plain product search, not the exact title.
-  const { results: realityResults, provider: realityProvider } = await webSearch(env, productSearchQuery, 6);
-  const realityLines = realityResults.length
-    ? realityResults
-        .map((r, i) => `${i + 1}. [${domainOf(r.url)}] ${r.title} — ${(r.highlight || '').slice(0, 180)}`)
-        .join('\n')
-    : '(no results found for this product search)';
+  // Step 3a — REALITY evidence (ask for images so reference URL can be preserved)
+  const { results: realityResults, provider: realityProvider } = await webSearch(
+    env,
+    productSearchQuery,
+    6,
+    { includeImages: true }
+  );
 
-  // Step 3b — SATURATION evidence: exact-phrase search for the full title.
-  const { results: saturationResults, provider: saturationProvider } = await webSearch(env, `"${topic.keyword}"`, 8);
+  // Fail closed if reality search returned nothing — do not guess blindly
+  if (!realityResults.length) {
+    const reason = `Reality search returned 0 results for "${productSearchQuery}" (${realityProvider}) — flagged for manual check.`;
+    await env.DB
+      .prepare(`UPDATE topics SET status = ?, rejection_reason = ?, updated_at = datetime('now') WHERE id = ?`)
+      .bind(STATUS.NEEDS_MANUAL_CHECK, reason, topic.id)
+      .run();
+    await enqueueForReview(env, topic.id);
+    return {
+      status: STATUS.NEEDS_MANUAL_CHECK,
+      reason,
+      searchConcept,
+      autocompleteInfo,
+      realityEvidence: [],
+      saturationEvidence: [],
+    };
+  }
+
+  const realityLines = realityResults
+    .map((r, i) => `${i + 1}. [${domainOf(r.url)}] ${r.title} — ${(r.highlight || '').slice(0, 180)}`)
+    .join('\n');
+
+  // Step 3b — SATURATION evidence
+  const { results: saturationResults, provider: saturationProvider } = await webSearch(
+    env,
+    `"${topic.keyword}"`,
+    8
+  );
   const saturationLines = saturationResults.length
     ? saturationResults
         .map((r, i) => `${i + 1}. [${domainOf(r.url)}] ${r.title} — ${(r.highlight || '').slice(0, 180)}`)
         .join('\n')
     : '(no results found for the exact full-title phrase)';
 
-  // Step 4 — final judgment, each step judged against its OWN evidence only.
+  // Step 4 — final judgment
   const categoryConstraint = CATEGORY_CONSTRAINTS[topic.category_slug] || '';
 
-  const systemPrompt = `You are the Viability Checker for a Pinterest affiliate site about renter-safe, no-permanent-fixture small-space home gym setups. This is a BACKSTOP — Topic Scout is instructed not to propose fabricated or off-category ideas, but it sometimes finds a new way around that instruction, so you check independently.
+  const systemPrompt = `You are the Viability Checker for a Pinterest affiliate site about renter-safe, no-permanent-fixture small-space home gym setups.
 
-Check things in THIS order. The first one that fails decides the verdict — do not keep checking after a rejection. Each step has its OWN evidence — do not use the wrong evidence for a step.
+Check things in THIS order. The first one that fails decides the verdict:
 
 STEP A — CATEGORY FIT: this category's defining constraint is: ${categoryConstraint}
-Reject as "rejected_off_category" if the topic doesn't genuinely match that specific constraint, even if it's a real, good idea for a DIFFERENT category.
+Reject as "rejected_off_category" if the topic doesn't genuinely match that specific constraint.
 
-STEP B — REALITY: use the PRODUCT SEARCH results (not the exact-title results) as evidence. Reject as "rejected_not_real" only if these results give no indication this type of product/setup genuinely exists — e.g. no real retailer, manufacturer, or community results describing anything like this combination. If the product search surfaces genuine listings for this type of product (even if worded differently than the candidate title), treat it as real — a real product being described with different, more creative words is expected and not a sign of fabrication.
+STEP B — REALITY: use the PRODUCT SEARCH results (not the exact-title results). Reject as "rejected_not_real" if these results give no indication this type of product/setup genuinely exists.
 
-STEP C — DEMAND: only if it passed A and B. Judge the underlying SEARCH CONCEPT using the autocomplete evidence for that concept. Reject as "rejected_no_volume" if the underlying concept shows no real demand — treat a blocked/empty autocomplete result as neutral, not as proof of low demand.
+STEP C — DEMAND: judge the underlying SEARCH CONCEPT using autocomplete evidence. Reject as "rejected_no_volume" only if autocomplete clearly shows no demand (treat blocked/empty as neutral).
 
-STEP D — SATURATION: only if it passed A, B, and C. Use the EXACT-TITLE search results as evidence. Reject as "rejected_saturated" if these are already dominated by several strong, highly relevant, well-established pages covering this precise execution.
+STEP D — SATURATION: use the EXACT-TITLE search results. Reject as "rejected_saturated" if already dominated by strong competing pages covering this exact execution.
 
-Otherwise mark "viable".
+Otherwise mark "viable". If evidence is genuinely ambiguous, mark "needs_manual_check".
 
-A known past mistake: "closet corner gym" was approved despite zero real demand for that underlying concept, while "closet gym" had real demand — judge the underlying concept's demand correctly in Step C. A second known mistake: a real "Underbed Rolling Dumbbell Storage Rack" product was wrongly rejected as not real, because the reality check searched the exact decorative title instead of a plain product search — that's why Step B now uses different evidence than Step D.
-
-Respond ONLY with JSON: {"status": "viable" | "rejected_off_category" | "rejected_not_real" | "rejected_no_volume" | "rejected_saturated", "reason": "one sentence naming which step failed and why"}`;
+Respond ONLY with JSON: {"status": "viable" | "needs_manual_check" | "rejected_off_category" | "rejected_not_real" | "rejected_no_volume" | "rejected_saturated", "reason": "one sentence naming which step decided it and why"}`;
 
   const userPrompt = `Full candidate title: "${topic.keyword}"
 Category: ${topic.category_slug} (constraint: ${categoryConstraint})
 
---- Evidence for STEP B (reality) — product search: "${productSearchQuery}" (provider: ${realityProvider}) ---
+--- STEP B (reality) — product search: "${productSearchQuery}" (provider: ${realityProvider}) ---
 ${realityLines}
 
---- Evidence for STEP C (demand) — distilled concept: "${searchConcept}" ---
+--- STEP C (demand) — distilled concept: "${searchConcept}" ---
 Autocomplete: ${autocompleteLine}
 
---- Evidence for STEP D (saturation) — exact full-title search (provider: ${saturationProvider}) ---
+--- STEP D (saturation) — exact full-title search (provider: ${saturationProvider}) ---
 ${saturationLines}`;
 
-  const verdict = await askGroqForJSON(env.GROQ_API_KEY, {
-    systemPrompt,
-    userPrompt,
-    temperature: 0.3,
-    maxTokens: 500,
-  });
+  const verdict = requirePlainObject(
+    await askGroqForJSON(env.GROQ_API_KEY, {
+      systemPrompt,
+      userPrompt,
+      temperature: 0.2,
+      maxTokens: 500,
+    }),
+    'Viability verdict'
+  );
 
   const allowed = [
     STATUS.VIABLE,
+    STATUS.NEEDS_MANUAL_CHECK,
     STATUS.REJECTED_OFF_CATEGORY,
     STATUS.REJECTED_NOT_REAL,
     STATUS.REJECTED_NO_VOLUME,
     STATUS.REJECTED_SATURATED,
   ];
-  const status = allowed.includes(verdict.status) ? verdict.status : STATUS.VIABLE;
-  const reason = typeof verdict.reason === 'string' ? verdict.reason : '(no reason given)';
+  // Never fail-open to VIABLE on malformed/unknown verdict
+  const status = allowed.includes(verdict.status) ? verdict.status : STATUS.NEEDS_MANUAL_CHECK;
+  const reason = typeof verdict.reason === 'string' && verdict.reason.trim()
+    ? verdict.reason.trim()
+    : 'Malformed or empty verdict — routed to manual check';
+
+  const realityEvidence = toEvidence(realityResults, 4);
+  const saturationEvidence = toEvidence(saturationResults, 3);
+  const groundingPayload = JSON.stringify({
+    search_concept: searchConcept,
+    product_search_query: productSearchQuery,
+    reality_provider: realityProvider,
+    reality: realityEvidence,
+    saturation: saturationEvidence,
+  });
 
   await env.DB
-    .prepare(`UPDATE topics SET status = ?, rejection_reason = ?, updated_at = datetime('now') WHERE id = ?`)
-    .bind(status, status === STATUS.VIABLE ? null : reason, topic.id)
+    .prepare(
+      `UPDATE topics
+       SET status = ?, rejection_reason = ?, grounding_json = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    )
+    .bind(status, status === STATUS.VIABLE ? null : reason, groundingPayload, topic.id)
     .run();
+
+  if (status === STATUS.NEEDS_MANUAL_CHECK) {
+    await enqueueForReview(env, topic.id);
+  }
 
   return {
     status,
     reason,
     searchConcept,
     autocompleteInfo,
-    realityEvidence: toEvidence(realityResults),
-    saturationEvidence: toEvidence(saturationResults),
+    realityEvidence,
+    saturationEvidence,
   };
 }

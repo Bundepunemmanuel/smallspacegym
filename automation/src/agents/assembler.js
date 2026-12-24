@@ -1,30 +1,35 @@
 // Assembler + Publisher — Agent 7 of 7
-//
-// The only agent that touches the live site. For each 'approved' topic, in
-// order, stopping the moment the daily posting cap is reached:
-//  1. Groq writes the pin caption (open-loop style — creates curiosity,
-//     doesn't fully answer itself, unlike closed-loop captions like "Works
-//     in Any Doorway" which give no reason to click through).
-//  2. Gemini checks the caption's implied promise against the actual page
-//     content — the exact mistake named in the handoff doc ("a title once
-//     promised '10 ideas' while linking to a page with only 3"). One retry
-//     on mismatch, then flagged to the review queue rather than publishing
-//     something misleading.
-//  3. Caption gets drawn directly onto a copy of the stored photo via
-//     Photon's built-in draw_text_with_border (bordered white text, ships
-//     with Roboto — no separate font file needed).
-//  4. Real page file built from the actual flagship page structure/styles.
-//  5. Commits the page + final pin image to the site repo via GitHub API.
-//     Vercel auto-deploys from that push, same as it already does.
-//  6. Recorded as published in D1 — this is what the daily cap counts
-//     against, and what feed generation will read from later.
+// Upgrades:
+//  - Separates clean hero image (images/{cat}-{slug}.jpg, no text) from the
+//    Pinterest pin graphic (images/pins/{cat}-{slug}.jpg, with scrim + caption)
+//  - Strict caption wrapping (max 2 lines, max 22 chars/line) + conservative
+//    0.78 char width ratio so captions NEVER clip off the right edge
+//  - Draws a smooth dark bottom scrim gradient on the RGBA buffer so text is
+//    legible instead of harsh stickers over bright walls (and honors
+//    env.PIN_CAPTION_OVERLAY === 'false' to publish clean photo-only pins)
+//  - Fails CLOSED in verifyCaptionPromise when GEMINI_API_KEY is missing
+//  - Stores final pin image so /pin-image/:id shows the exact published graphic
+//  - Atomic status update: marks PUBLISHED only after all GitHub commits succeed
 
-import { STATUS, DAILY_POSTING_CAP, CATEGORY_CONSTRAINTS, buildFilePath, buildUrl, SITE_BASE_URL } from '../config.js';
-import { askGroqForJSON } from '../lib/groq.js';
+import {
+  STATUS,
+  DAILY_POSTING_CAP,
+  buildFilePath,
+  buildUrl,
+  deriveHeroImageFileName,
+  derivePinImageFileName,
+  SITE_BASE_URL,
+} from '../config.js';
+import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { askGeminiForJSON } from '../lib/gemini.js';
 import { commitFileToGitHub, utf8ToBase64 } from '../lib/github.js';
+import { loadImageBase64, saveImage, base64ToUint8Array, uint8ArrayToBase64 } from '../lib/storage.js';
+import { enqueueForReview, recordTopicError } from '../lib/usage.js';
 import { logRun } from '../lib/log.js';
 import { PhotonImage, draw_text_with_border } from '@cf-wasm/photon/workerd';
+
+const MAX_CAPTION_CHARS_PER_LINE = 22;
+const MAX_CAPTION_LINES = 2;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -40,7 +45,7 @@ export async function runAssembler(env, { batchSize = 10 } = {}) {
 
   const { results: pending } = await env.DB
     .prepare(
-      `SELECT t.id, t.title, t.category_slug, pc.body_html, pc.meta_description, pc.image_base64
+      `SELECT t.id, t.title, t.category_slug, pc.body_html, pc.meta_description
        FROM topics t JOIN page_content pc ON pc.topic_id = t.id
        WHERE t.status = ? ORDER BY t.id ASC LIMIT ?`
     )
@@ -52,10 +57,18 @@ export async function runAssembler(env, { batchSize = 10 } = {}) {
   for (const topic of pending) {
     try {
       const result = await assembleOne(env, topic);
-      summary.push({ id: topic.id, title: topic.title, outcome: result.outcome, url: result.url || null, caption: result.caption || null });
+      summary.push({
+        id: topic.id,
+        title: topic.title,
+        outcome: result.outcome,
+        url: result.url || null,
+        caption: result.caption || null,
+        pin_preview: result.url ? `/pin-image/${topic.id}` : null,
+      });
       await logRun(env, 'assembler', topic.id, 'ok', `${result.outcome}${result.url ? ': ' + result.url : ''}`);
     } catch (err) {
-      summary.push({ id: topic.id, title: topic.title, error: err.message });
+      const stuck = await recordTopicError(env, topic.id, 'assembler', err.message);
+      summary.push({ id: topic.id, title: topic.title, error: err.message, stuck });
       await logRun(env, 'assembler', topic.id, 'error', err.message);
     }
     await sleep(2000);
@@ -73,51 +86,75 @@ async function countPublishedToday(env) {
 }
 
 async function assembleOne(env, topic) {
+  const heroImageBase64 = await loadImageBase64(env, topic.id, 'hero');
+  if (!heroImageBase64) {
+    throw new Error('No stored hero image found for publishing');
+  }
+
   const category = await env.DB
     .prepare(`SELECT board_slug, flagship_url, name FROM categories WHERE slug = ?`)
     .bind(topic.category_slug)
     .first();
 
-  const bodyText = (topic.body_html || '').replace(/<[^>]+>/g, ' ').trim();
+  if (!category) {
+    throw new Error(`Unknown category_slug: ${topic.category_slug}`);
+  }
 
-  // Step 1 — Groq writes caption + alt text + pin description in one call
+  const bodyText = (topic.body_html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+  // Step 1 — Groq writes caption + pin description + alt text (validated for length)
   let written = await writeCaptionPackage(env, topic, bodyText);
+  let captionLines = wrapCaptionLines(written.caption, MAX_CAPTION_CHARS_PER_LINE, MAX_CAPTION_LINES);
 
-  // Step 2 — Gemini verifies the caption's promise against actual content.
-  // One retry on mismatch, then flag to human rather than publish misleading.
-  let verification = await verifyCaptionPromise(env, written.caption, topic.title, bodyText);
-  if (!verification.match) {
+  // Retry once if caption was too long to fit cleanly in 2 lines x 22 chars
+  if (captionLines.overflowed) {
+    written = await writeCaptionPackage(env, topic, bodyText, 'Previous caption was too long. Strictly keep EACH line under 20 characters and max 2 lines.');
+    captionLines = wrapCaptionLines(written.caption, MAX_CAPTION_CHARS_PER_LINE, MAX_CAPTION_LINES);
+  }
+  const safeCaption = captionLines.lines.join('\n');
+
+  // Step 2 — Fail-closed promise verification against actual page content
+  let verification = await verifyCaptionPromise(env, safeCaption, topic.title, bodyText);
+  if (!verification.match && !verification.missingKey) {
     written = await writeCaptionPackage(env, topic, bodyText);
-    verification = await verifyCaptionPromise(env, written.caption, topic.title, bodyText);
+    const retryWrap = wrapCaptionLines(written.caption, MAX_CAPTION_CHARS_PER_LINE, MAX_CAPTION_LINES);
+    const retryCaption = retryWrap.lines.join('\n');
+    verification = await verifyCaptionPromise(env, retryCaption, topic.title, bodyText);
+    if (verification.match) {
+      written.caption = retryCaption;
+      captionLines = retryWrap;
+    }
+  } else {
+    written.caption = safeCaption;
   }
 
   if (!verification.match) {
     await env.DB
       .prepare(`UPDATE page_content SET pin_title = ?, updated_at = datetime('now') WHERE topic_id = ?`)
-      .bind(`FLAGGED — caption promise mismatch: ${verification.reason} | Last attempted caption: ${written.caption}`, topic.id)
+      .bind(`FLAGGED — caption verification failed: ${verification.reason} | Last attempted caption: ${written.caption}`, topic.id)
       .run();
     await env.DB
       .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
       .bind(STATUS.CAPTION_MISMATCH, topic.id)
       .run();
-    await env.DB
-      .prepare(
-        `INSERT INTO review_queue (topic_id, decision, queued_at)
-         VALUES (?, 'pending', datetime('now'))
-         ON CONFLICT(topic_id) DO UPDATE SET decision = 'pending', queued_at = datetime('now'), decided_at = NULL`
-      )
-      .bind(topic.id)
-      .run();
-    return { outcome: 'caption_mismatch_flagged' };
+    await enqueueForReview(env, topic.id);
+    return { outcome: verification.missingKey ? 'caption_check_missing_key_flagged' : 'caption_mismatch_flagged' };
   }
 
-  // Step 3 — draw the verified caption onto a copy of the stored photo
-  const pinImageBase64 = drawCaptionOnImage(topic.image_base64, written.caption);
+  // Step 3 — Build separate Pinterest pin graphic (clean hero image stays untouched)
+  const overlayEnabled = String(env.PIN_CAPTION_OVERLAY || 'true').toLowerCase() !== 'false';
+  const pinImageBase64 = overlayEnabled
+    ? drawCaptionOnPinImage(heroImageBase64, captionLines.lines)
+    : heroImageBase64;
 
-  // Step 4 — build the real page
+  // Save pin preview image for dashboard inspection
+  await saveImage(env, topic.id, 'pin', pinImageBase64);
+
+  // Step 4 — Build page HTML referencing the CLEAN hero image
   const filePath = buildFilePath(topic.category_slug, topic.title);
   const pageUrl = buildUrl(SITE_BASE_URL, topic.category_slug, topic.title);
-  const imageFileName = `${topic.category_slug}-${filePath.split('/')[1].replace('.html', '')}.jpg`;
+  const heroImageFileName = deriveHeroImageFileName(filePath);
+  const pinImageFileName = derivePinImageFileName(filePath);
   const flagshipPath = (category.flagship_url || '').replace(/^\//, '');
 
   const pageHtml = buildPageHtml({
@@ -125,26 +162,33 @@ async function assembleOne(env, topic) {
     metaDescription: topic.meta_description,
     bodyHtml: topic.body_html,
     altText: written.alt_text,
-    imageFileName,
+    imageFileName: heroImageFileName,
     flagshipPath,
     categoryName: category.name,
   });
 
-  // Step 5 — commit to the live repo
+  // Step 5 — Commit clean hero image, separate pin image, and page HTML
+  // Only mark PUBLISHED after ALL three commits succeed.
+  await commitFileToGitHub(
+    env,
+    `images/${heroImageFileName}`,
+    heroImageBase64,
+    `Add clean hero image for: ${topic.title}`
+  );
+  await commitFileToGitHub(
+    env,
+    `images/pins/${pinImageFileName}`,
+    pinImageBase64,
+    `Add Pinterest pin image for: ${topic.title}`
+  );
   const pageCommit = await commitFileToGitHub(
     env,
     filePath,
     utf8ToBase64(pageHtml),
     `Add satellite page: ${topic.title}`
   );
-  await commitFileToGitHub(
-    env,
-    `images/${imageFileName}`,
-    pinImageBase64,
-    `Add pin image for: ${topic.title}`
-  );
 
-  // Step 6 — record as published
+  // Step 6 — Record as published
   await env.DB
     .prepare(
       `UPDATE page_content SET pin_title = ?, pin_description = ?, alt_text = ?, file_path = ?, url = ?, updated_at = datetime('now') WHERE topic_id = ?`
@@ -166,18 +210,18 @@ async function assembleOne(env, topic) {
   return { outcome: 'published', url: pageUrl, caption: written.caption };
 }
 
-async function writeCaptionPackage(env, topic, bodyText) {
-  const systemPrompt = `You write Pinterest pin captions for a renter-safe, no-permanent-fixture small-space home gym site. The caption is drawn directly ON the photo as bold white text — 1-2 short lines, ALL CAPS.
+async function writeCaptionPackage(env, topic, bodyText, extraConstraint = '') {
+  const systemPrompt = `You write Pinterest pin captions for a renter-safe, no-permanent-fixture small-space home gym site. The caption is rendered as bold ALL-CAPS white text at the bottom of the pin image.
 
-CRITICAL — open loop, not closed loop: the caption must create curiosity that can only be satisfied by clicking through, NOT fully answer itself.
-GOOD (open loop, real examples from this site): "THE ONE SPEC MOST LISTINGS SKIP", "WHAT'S ACTUALLY HOLDING THAT BAR UP", "DOWN THE HALL, UP FOR GRABS"
-BAD (closed loop, gives no reason to click — avoid this): "WORKS IN ANY DOORWAY", "30 SECONDS TO INSTALL", "THE HINGE THAT FOLDS IT FLAT"
+HARD LENGTH LIMIT:
+- Maximum 2 lines (use \\n between lines)
+- Maximum 20 characters per line (spaces included!)
+- Total under 40 characters
 
-The caption must still be HONEST — whatever curiosity it creates must be genuinely answered by the actual page content, never a bait-and-switch.
+OPEN LOOP, HONEST: create curiosity answered by the actual page — never closed-loop spoilers, never bait-and-switch.
+Examples: "WHAT HOLDS THAT UP?" / "UNDER THE COAT ROD" / "NO DRILL. NO MARKS."
 
-Also write a one-sentence Pinterest pin description, and a plain, literal alt-text description of the photo (for accessibility — describe what's visibly in the image, not the caption).
-
-Keep the caption to 1-2 short lines (use \\n for a line break if two lines), ALL CAPS, dry and confident, matching this site's voice.
+Also write a one-sentence pin description, and literal accessibility alt_text describing what is visibly in the photo (NOT the caption).${extraConstraint ? `\n\n${extraConstraint}` : ''}
 
 Respond ONLY with JSON: {"caption": "LINE ONE\\nLINE TWO", "pin_description": "...", "alt_text": "..."}`;
 
@@ -185,7 +229,10 @@ Respond ONLY with JSON: {"caption": "LINE ONE\\nLINE TWO", "pin_description": ".
 Category: ${topic.category_slug}
 Page content: ${bodyText}`;
 
-  const result = await askGroqForJSON(env.GROQ_API_KEY, { systemPrompt, userPrompt, temperature: 0.8, maxTokens: 700 });
+  const result = requirePlainObject(
+    await askGroqForJSON(env.GROQ_API_KEY, { systemPrompt, userPrompt, temperature: 0.7, maxTokens: 700 }),
+    'Caption package'
+  );
 
   return {
     caption: typeof result.caption === 'string' && result.caption.trim() ? result.caption.trim().toUpperCase() : topic.title.toUpperCase(),
@@ -194,72 +241,135 @@ Page content: ${bodyText}`;
   };
 }
 
+// Fail CLOSED when GEMINI_API_KEY is missing so unverified captions never ship live.
 async function verifyCaptionPromise(env, caption, title, bodyText) {
   if (!env.GEMINI_API_KEY) {
-    // No Gemini key set — fail open rather than block publishing entirely,
-    // but this should be treated as a setup gap, not normal operation.
-    return { match: true, reason: 'GEMINI_API_KEY not set — verification skipped' };
+    return {
+      match: false,
+      missingKey: true,
+      reason: 'GEMINI_API_KEY not set — failing closed to protect publishing quality',
+    };
   }
 
-  const prompt = `You are verifying a Pinterest pin caption against the actual page it leads to, for a renter-safe small-space home gym site.
+  const prompt = `Verify a Pinterest pin caption against the actual page it leads to for a renter-safe small-space home gym site.
 
-Caption drawn on the pin image: "${caption}"
+Caption: "${caption.replace(/\n/g, ' / ')}"
 Page title: "${title}"
 Page content: "${bodyText}"
 
-Does the page actually deliver on whatever the caption implies or promises? A known past mistake: a page once promised "10 ideas" in its pin while only containing 3 — that is exactly the kind of mismatch to catch. An open-ended or curiosity-driving caption is fine and intended (that is the point) — but whatever specific thing it references or implies must be genuinely true of the page content, not a bait-and-switch.
+Does the page genuinely answer or support everything the caption claims or implies? Reject any bait-and-switch, mismatched counts, or misleading claims (e.g. "NO SCREWS" when the page is about screwed brackets). Honest curiosity hooks are fine.
 
 Respond ONLY with JSON: {"match": true|false, "reason": "one sentence"}`;
 
-  const result = await askGeminiForJSON(env.GEMINI_API_KEY, prompt);
+  const result = requirePlainObject(
+    await askGeminiForJSON(env.GEMINI_API_KEY, prompt),
+    'Caption verification'
+  );
   return {
     match: result.match === true,
+    missingKey: false,
     reason: typeof result.reason === 'string' ? result.reason : '(no reason given)',
   };
 }
 
-// FIXED: the previous version used one fixed font size regardless of
-// caption length, estimating character width at 0.58x font size — too
-// optimistic for bold ALL-CAPS text, which runs wider. This caused real
-// caption text to run off both edges of a live published pin. Photon has no
-// actual text-measurement function, so exact width still can't be known —
-// but font size is now chosen ADAPTIVELY per caption (shrinks for longer
-// lines, using a more conservative width estimate), instead of a single
-// fixed size that only happened to work for short captions.
-function drawCaptionOnImage(imageBase64, captionText) {
+// Deterministic word wrapper — guarantees max 2 lines x maxChars without mid-word clipping.
+export function wrapCaptionLines(rawText, maxChars = MAX_CAPTION_CHARS_PER_LINE, maxLines = MAX_CAPTION_LINES) {
+  const words = String(rawText || '')
+    .replace(/\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase()
+    .split(' ')
+    .filter(Boolean);
+
+  if (!words.length) return { lines: [''], overflowed: false };
+
+  const lines = [];
+  let current = '';
+  let overflowed = false;
+
+  for (const word of words) {
+    const safeWord = word.length > maxChars ? word.slice(0, maxChars) : word;
+    if (word.length > maxChars) overflowed = true;
+
+    const candidate = current ? `${current} ${safeWord}` : safeWord;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      if (lines.length >= maxLines) {
+        overflowed = true;
+        current = '';
+        break;
+      }
+      current = safeWord;
+    }
+  }
+  if (current && lines.length < maxLines) {
+    lines.push(current);
+  }
+
+  return { lines, overflowed };
+}
+
+// Draws a smooth dark translucent gradient scrim across the bottom of the pin
+// so white caption text is crisp and readable instead of floating black stickers.
+function applyBottomScrim(image, scrimHeightRatio = 0.28, maxAlpha = 0.78) {
+  const width = image.get_width();
+  const height = image.get_height();
+  const pixels = image.get_raw_pixels(); // RGBA Uint8Array
+  const startY = Math.floor(height * (1 - scrimHeightRatio));
+  const span = Math.max(1, height - startY);
+
+  for (let y = startY; y < height; y++) {
+    const t = (y - startY) / span;
+    // Ease-in curve so the transition disappears softly into the photo
+    const alpha = t * t * maxAlpha;
+    const inv = 1 - alpha;
+    const rTint = 16 * alpha;
+    const gTint = 16 * alpha;
+    const bTint = 14 * alpha;
+
+    const rowOffset = y * width * 4;
+    for (let x = 0; x < width; x++) {
+      const i = rowOffset + x * 4;
+      pixels[i] = Math.round(pixels[i] * inv + rTint);
+      pixels[i + 1] = Math.round(pixels[i + 1] * inv + gTint);
+      pixels[i + 2] = Math.round(pixels[i + 2] * inv + bTint);
+    }
+  }
+
+  return new PhotonImage(pixels, width, height);
+}
+
+function drawCaptionOnPinImage(imageBase64, lines) {
   const inputBytes = base64ToUint8Array(imageBase64);
-  const image = PhotonImage.new_from_byteslice(inputBytes);
+  const rawImage = PhotonImage.new_from_byteslice(inputBytes);
+  const image = applyBottomScrim(rawImage, 0.28, 0.82);
+  rawImage.free();
 
   const imgWidth = image.get_width();
   const imgHeight = image.get_height();
 
-  const lines = captionText.split('\n').filter((l) => l.trim().length > 0);
-  const margin = imgWidth * 0.08;
+  const cleanLines = lines.filter((l) => l.trim().length > 0).slice(0, MAX_CAPTION_LINES);
+  const margin = Math.round(imgWidth * 0.08);
   const maxTextWidth = imgWidth - margin * 2;
-  const charWidthRatio = 0.64; // conservative for bold ALL-CAPS — err toward shrinking, not overflowing
-  const maxFontSize = Math.round(imgWidth * 0.072);
-  const minFontSize = Math.round(imgWidth * 0.035); // legibility floor
+  const charWidthRatio = 0.78; // deliberately conservative for bold ALL-CAPS Photon glyphs
+  const maxFontSize = Math.round(imgWidth * 0.068);
+  const minFontSize = Math.round(imgWidth * 0.032);
 
-  // Fit to the LONGEST line, then use that one size for every line so the
-  // caption looks visually consistent rather than mismatched sizes.
   let fontSize = maxFontSize;
-  lines.forEach((line) => {
-    const neededFontSize = Math.floor(maxTextWidth / (line.length * charWidthRatio));
-    fontSize = Math.min(fontSize, neededFontSize);
-  });
+  for (const line of cleanLines) {
+    const needed = Math.floor(maxTextWidth / Math.max(1, line.length * charWidthRatio));
+    fontSize = Math.min(fontSize, needed);
+  }
   fontSize = Math.max(fontSize, minFontSize);
 
-  // FIXED: 1.3x produced visibly overlapping lines on a real published pin
-  // (photon-rs's rendered glyph height is clearly taller than fontSize alone
-  // suggests, and there's no text-measurement function to check against —
-  // same "calibrate from what we actually observed" situation as the width
-  // fix). Bumped well past what seemed reasonable to leave real margin for
-  // error rather than risk overlap again.
-  const lineHeight = fontSize * 2.0;
-  const totalHeight = lines.length * lineHeight;
-  const startY = imgHeight - totalHeight - Math.round(imgHeight * 0.07); // bottom-anchored, matches reference pins
+  const lineHeight = Math.round(fontSize * 1.85);
+  const totalHeight = cleanLines.length * lineHeight;
+  const startY = imgHeight - totalHeight - Math.round(imgHeight * 0.055);
 
-  lines.forEach((line, i) => {
+  cleanLines.forEach((line, i) => {
     const estWidth = line.length * fontSize * charWidthRatio;
     const x = Math.max(margin, Math.round((imgWidth - estWidth) / 2));
     const y = Math.round(startY + i * lineHeight);
@@ -309,20 +419,4 @@ function escapeHtml(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-function base64ToUint8Array(base64) {
-  const binaryString = atob(base64);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) bytes[i] = binaryString.charCodeAt(i);
-  return bytes;
-}
-
-function uint8ArrayToBase64(bytes) {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
 }

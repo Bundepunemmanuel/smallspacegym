@@ -15,3 +15,9 @@ crons = [
   "30 13 * * *",
   "45 13 * * *",
 ]
+
+# Optional: uncomment after running `npx wrangler r2 bucket create smallspacegym-images`
+# to store generated hero/pin images in R2 instead of base64 blobs in D1.
+# [[r2_buckets]]
+# binding = "IMAGES_BUCKET"
+# bucket_name = "smallspacegym-images"

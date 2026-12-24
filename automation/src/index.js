@@ -1,5 +1,5 @@
-// Entry point — wires routes to agents, plus a simple cookie-based ops
-// dashboard so the password only has to be entered once per browser.
+// Entry point — wires routes to agents, plus signed-cookie ops dashboard,
+// separate hero/pin image previews, and daily Neuron budget telemetry.
 
 import { runTopicScout } from './agents/topicScout.js';
 import { runViabilityChecker } from './agents/viabilityChecker.js';
@@ -9,16 +9,16 @@ import { runImageQA } from './agents/imageQA.js';
 import { runCategoryAudit } from './agents/categoryAudit.js';
 import { runAssembler } from './agents/assembler.js';
 import { renderFeedXml } from './lib/feed.js';
+import { checkOpsPassword, createSessionCookieHeader, verifyLoginPassword } from './lib/auth.js';
+import { loadImageBase64, base64ToUint8Array } from './lib/storage.js';
+import { getUsageBreakdown } from './lib/usage.js';
 import { STATUS } from './config.js';
-
-const SESSION_COOKIE = 'sgym_ops_session';
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    // PUBLIC — no auth. Pinterest's crawler fetches these directly and
-    // can't log into the dashboard. Must stay ahead of every auth check.
+    // PUBLIC — Pinterest's crawler fetches these directly.
     if (url.pathname.startsWith('/feed/') && url.pathname.endsWith('.xml')) {
       const boardSlug = url.pathname.slice('/feed/'.length, -'.xml'.length);
       try {
@@ -38,16 +38,22 @@ export default {
         const topicCount = await env.DB
           .prepare('SELECT COUNT(*) as n FROM topics')
           .first();
+        const usage = await getUsageBreakdown(env);
 
         return Response.json({
           ok: true,
           db_connected: true,
+          r2_bound: Boolean(env.IMAGES_BUCKET),
           categories: categories.results,
           seeded_topics: topicCount.n,
+          neuron_usage: usage,
           secrets_present: {
             GITHUB_PAT: Boolean(env.GITHUB_PAT),
             EXA_API_KEY: Boolean(env.EXA_API_KEY),
+            TAVILY_API_KEY: Boolean(env.TAVILY_API_KEY),
             GROQ_API_KEY: Boolean(env.GROQ_API_KEY),
+            GEMINI_API_KEY: Boolean(env.GEMINI_API_KEY),
+            SESSION_SECRET: Boolean(env.SESSION_SECRET),
           },
         });
       } catch (err) {
@@ -55,9 +61,9 @@ export default {
       }
     }
 
-    // --- Dashboard: login form + buttons, auth via cookie after first login ---
+    // --- Dashboard auth (signed HMAC cookie, never raw password) ---
     if (url.pathname === '/dashboard') {
-      if (!checkOpsPassword(request, env)) {
+      if (!(await checkOpsPassword(request, env))) {
         return htmlResponse(renderLoginPage(false));
       }
       return htmlResponse(renderDashboardPage());
@@ -66,100 +72,49 @@ export default {
     if (url.pathname === '/dashboard/login' && request.method === 'POST') {
       const form = await request.formData();
       const password = form.get('password');
-      if (password && password === env.REVIEW_DASHBOARD_PASSWORD) {
+      if (verifyLoginPassword(password, env)) {
+        const cookieHeader = await createSessionCookieHeader(env);
         const headers = new Headers({ Location: '/dashboard' });
-        headers.append(
-          'Set-Cookie',
-          `${SESSION_COOKIE}=${encodeURIComponent(password)}; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax`
-        );
+        headers.append('Set-Cookie', cookieHeader);
         return new Response(null, { status: 302, headers });
       }
       return htmlResponse(renderLoginPage(true), 401);
     }
 
-    // --- Agent triggers + debug routes (now also accept the dashboard's cookie) ---
-    if (url.pathname === '/run/topic-scout') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+    // --- Agent triggers ---
+    const agentRoutes = {
+      '/run/topic-scout': runTopicScout,
+      '/run/viability-checker': runViabilityChecker,
+      '/run/writer': runWriter,
+      '/run/image-generator': runImageGenerator,
+      '/run/image-qa': runImageQA,
+      '/run/assembler': runAssembler,
+      '/run/category-audit': runCategoryAudit,
+    };
+
+    if (agentRoutes[url.pathname]) {
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
       try {
-        const summary = await runTopicScout(env);
+        const summary = await agentRoutes[url.pathname](env);
         return Response.json({ ok: true, summary });
       } catch (err) {
         return Response.json({ ok: false, error: err.message }, { status: 500 });
       }
     }
 
-    if (url.pathname === '/run/viability-checker') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
-      try {
-        const summary = await runViabilityChecker(env);
-        return Response.json({ ok: true, summary });
-      } catch (err) {
-        return Response.json({ ok: false, error: err.message }, { status: 500 });
-      }
-    }
-
-    if (url.pathname === '/run/writer') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
-      try {
-        const summary = await runWriter(env);
-        return Response.json({ ok: true, summary });
-      } catch (err) {
-        return Response.json({ ok: false, error: err.message }, { status: 500 });
-      }
-    }
-
-    if (url.pathname === '/run/image-generator') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
-      try {
-        const summary = await runImageGenerator(env);
-        return Response.json({ ok: true, summary });
-      } catch (err) {
-        return Response.json({ ok: false, error: err.message }, { status: 500 });
-      }
-    }
-
-    if (url.pathname === '/run/image-qa') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
-      try {
-        const summary = await runImageQA(env);
-        return Response.json({ ok: true, summary });
-      } catch (err) {
-        return Response.json({ ok: false, error: err.message }, { status: 500 });
-      }
-    }
-
-    if (url.pathname === '/run/assembler') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
-      try {
-        const summary = await runAssembler(env);
-        return Response.json({ ok: true, summary });
-      } catch (err) {
-        return Response.json({ ok: false, error: err.message }, { status: 500 });
-      }
-    }
-
-    if (url.pathname === '/run/category-audit') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
-      try {
-        const summary = await runCategoryAudit(env);
-        return Response.json({ ok: true, summary });
-      } catch (err) {
-        return Response.json({ ok: false, error: err.message }, { status: 500 });
-      }
-    }
-
-    // Review Queue — lists anything waiting on a human decision (QA passes
-    // AND repeat QA failures alike, so nothing gets silently stuck).
+    // --- Review Queue (LEFT JOIN page_content so manual-check/stuck topics show too) ---
     if (url.pathname === '/review-queue' && request.method === 'GET') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
       try {
         const { results } = await env.DB
           .prepare(
-            `SELECT t.id, t.title, t.category_slug, t.status,
-                    pc.meta_description, pc.body_html, pc.image_qa_notes, pc.qa_attempts
+            `SELECT t.id, t.title, t.keyword, t.category_slug, t.status, t.rejection_reason,
+                    t.error_count, t.last_error,
+                    pc.meta_description, pc.body_html, pc.visual_spec, pc.image_model,
+                    pc.image_attempts, pc.image_qa_notes, pc.qa_attempts, pc.pin_title
              FROM review_queue rq
              JOIN topics t ON t.id = rq.topic_id
-             JOIN page_content pc ON pc.topic_id = t.id
+             LEFT JOIN page_content pc ON pc.topic_id = t.id
              WHERE rq.decision = 'pending'
              ORDER BY rq.queued_at ASC`
           )
@@ -171,19 +126,38 @@ export default {
     }
 
     if (url.pathname === '/review-queue/decide' && request.method === 'POST') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
       try {
         const body = await request.json();
-        const topicId = body.topic_id;
+        const topicId = Number(body.topic_id);
         const decision = body.decision;
-        if (!topicId || !['approved', 'rejected'].includes(decision)) {
-          return Response.json({ ok: false, error: 'topic_id and a valid decision are required' }, { status: 400 });
+        const allowed = ['approved', 'rejected', 'retry_image', 'retry_viability'];
+        if (!topicId || !allowed.includes(decision)) {
+          return Response.json({ ok: false, error: 'topic_id and valid decision required' }, { status: 400 });
         }
-        const newStatus = decision === 'approved' ? STATUS.APPROVED : STATUS.REJECTED_BY_HUMAN;
-        await env.DB
-          .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
-          .bind(newStatus, topicId)
-          .run();
+
+        if (decision === 'retry_image') {
+          await env.DB
+            .prepare(`UPDATE topics SET status = ?, error_count = 0, last_error = NULL, updated_at = datetime('now') WHERE id = ?`)
+            .bind(STATUS.WRITTEN, topicId)
+            .run();
+          await env.DB
+            .prepare(`UPDATE page_content SET qa_attempts = 0, updated_at = datetime('now') WHERE topic_id = ?`)
+            .bind(topicId)
+            .run();
+        } else if (decision === 'retry_viability') {
+          await env.DB
+            .prepare(`UPDATE topics SET status = ?, error_count = 0, last_error = NULL, updated_at = datetime('now') WHERE id = ?`)
+            .bind(STATUS.PROPOSED, topicId)
+            .run();
+        } else {
+          const newStatus = decision === 'approved' ? STATUS.APPROVED : STATUS.REJECTED_BY_HUMAN;
+          await env.DB
+            .prepare(`UPDATE topics SET status = ?, updated_at = datetime('now') WHERE id = ?`)
+            .bind(newStatus, topicId)
+            .run();
+        }
+
         await env.DB
           .prepare(`UPDATE review_queue SET decision = ?, decided_at = datetime('now') WHERE topic_id = ?`)
           .bind(decision, topicId)
@@ -194,34 +168,35 @@ export default {
       }
     }
 
-    // Serves a stored image directly (not JSON) — this is what the "View
-    // generated image" links in the dashboard table point to.
-    if (url.pathname.startsWith('/image/')) {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
-      const topicId = url.pathname.split('/image/')[1];
+    // Serve clean hero image (/image/:id) or final captioned pin (/pin-image/:id)
+    if (url.pathname.startsWith('/image/') || url.pathname.startsWith('/pin-image/')) {
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
+      const isPin = url.pathname.startsWith('/pin-image/');
+      const topicId = Number(url.pathname.split(isPin ? '/pin-image/' : '/image/')[1]);
+      if (!topicId) return new Response('Invalid topic ID', { status: 400 });
+
       try {
-        const row = await env.DB
-          .prepare(`SELECT image_base64 FROM page_content WHERE topic_id = ?`)
-          .bind(topicId)
-          .first();
-        if (!row || !row.image_base64) {
-          return new Response('No image stored for this topic', { status: 404 });
+        const b64 = await loadImageBase64(env, topicId, isPin ? 'pin' : 'hero');
+        if (!b64) {
+          return new Response(isPin ? 'No pin image stored yet' : 'No hero image stored for this topic', { status: 404 });
         }
-        const binaryString = atob(row.image_base64);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) bytes[i] = binaryString.charCodeAt(i);
-        return new Response(bytes, { headers: { 'Content-Type': 'image/jpeg' } });
+        return new Response(base64ToUint8Array(b64), { headers: { 'Content-Type': 'image/jpeg' } });
       } catch (err) {
         return new Response('Error loading image: ' + err.message, { status: 500 });
       }
     }
 
+    if (url.pathname === '/debug/usage') {
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
+      return Response.json({ ok: true, usage: await getUsageBreakdown(env) });
+    }
+
     if (url.pathname === '/debug/topics') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
       try {
         const { results } = await env.DB
           .prepare(
-            `SELECT id, category_slug, keyword, status, rejection_reason, source, created_at
+            `SELECT id, category_slug, keyword, status, rejection_reason, error_count, last_error, source, created_at
              FROM topics ORDER BY id DESC LIMIT 40`
           )
           .all();
@@ -232,11 +207,11 @@ export default {
     }
 
     if (url.pathname === '/debug/page-content') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
       try {
         const { results } = await env.DB
           .prepare(
-            `SELECT t.id, t.category_slug, t.title, t.status, pc.body_html, pc.meta_description
+            `SELECT t.id, t.category_slug, t.title, t.status, pc.visual_spec, pc.image_model, pc.meta_description, pc.body_html
              FROM page_content pc JOIN topics t ON t.id = pc.topic_id
              ORDER BY t.id DESC LIMIT 20`
           )
@@ -248,7 +223,7 @@ export default {
     }
 
     if (url.pathname === '/debug/feed-urls') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
       try {
         const { results } = await env.DB
           .prepare(`SELECT slug, name, board_slug, validated FROM categories ORDER BY board_slug`)
@@ -266,7 +241,7 @@ export default {
     }
 
     if (url.pathname === '/debug/status-counts') {
-      if (!checkOpsPassword(request, env)) return new Response('Unauthorized', { status: 401 });
+      if (!(await checkOpsPassword(request, env))) return new Response('Unauthorized', { status: 401 });
       try {
         const { results } = await env.DB
           .prepare(`SELECT status, COUNT(*) as n FROM topics GROUP BY status ORDER BY n DESC`)
@@ -283,31 +258,8 @@ export default {
     );
   },
 
-  async scheduled(event, env, ctx) {
-    // FIXED: running all 6 agents in one invocation hit a real wall —
-    // they all share the same Groq per-minute token budget, so by the time
-    // Viability Checker started, Topic Scout had already eaten into it,
-    // triggering rate-limit retries that compounded stage over stage until
-    // the whole invocation exceeded Cloudflare's 15-minute cron wall-time
-    // cap and got killed mid-script (silently — no JS error to catch, since
-    // it's an external termination, not a thrown exception). Every agent
-    // has proven itself fine running ALONE in every manual test — chaining
-    // them was the actual problem, not any individual step.
-    //
-    // Fix: separate cron schedules, 10 minutes apart (see wrangler.toml),
-    // each running exactly one stage, so each gets a fresh Groq budget
-    // instead of competing with the stage before it. event.cron tells us
-    // which schedule fired.
+  async scheduled(event, env) {
     const cron = event.cron;
-    // 4 schedules, not 5 — the "5 cron triggers" limit is PER ACCOUNT, not
-    // per Worker, and other Workers on this account already use at least
-    // one slot. Topic Scout and Viability Checker stay solo (the two
-    // heaviest Groq users — pairing either of them risks recreating the
-    // original compounding-delay failure). Writer+Image Generator were
-    // already safely paired (separate providers). Image QA+Assembler is the
-    // new pairing: Image QA is Groq-heavy (vision calls), but Assembler's
-    // Groq use is small — capped at 8 calls/day by the posting cap, each
-    // just a short caption — so the shared risk here is real but minor.
     const stepsBySchedule = {
       '0 13 * * *': ['topic_scout', () => runTopicScout(env)],
       '15 13 * * *': ['viability_checker', () => runViabilityChecker(env)],
@@ -322,10 +274,6 @@ export default {
       '45 13 * * *': [
         'image_qa_and_assembler',
         async () => {
-          // Assembler only ever touches status='approved' topics, which can
-          // only exist if a person clicked Approve themselves — running it
-          // on a schedule automates publishing AFTER that human decision,
-          // it doesn't bypass it. The review gate is the Approve click itself.
           const qaResult = await runImageQA(env);
           const assemblerResult = await runAssembler(env);
           return { image_qa: qaResult, assembler: assemblerResult };
@@ -349,25 +297,6 @@ export default {
     }
   },
 };
-
-function checkOpsPassword(request, env) {
-  if (!env.REVIEW_DASHBOARD_PASSWORD) return false;
-  const headerVal = request.headers.get('x-ops-password');
-  const url = new URL(request.url);
-  const queryVal = url.searchParams.get('password');
-  const cookieVal = getCookie(request, SESSION_COOKIE);
-  return (
-    headerVal === env.REVIEW_DASHBOARD_PASSWORD ||
-    queryVal === env.REVIEW_DASHBOARD_PASSWORD ||
-    cookieVal === env.REVIEW_DASHBOARD_PASSWORD
-  );
-}
-
-function getCookie(request, name) {
-  const cookieHeader = request.headers.get('Cookie') || '';
-  const match = cookieHeader.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
-  return match ? decodeURIComponent(match[1]) : null;
-}
 
 function htmlResponse(body, status = 200) {
   return new Response(body, { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
@@ -406,10 +335,10 @@ function renderDashboardPage() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Small Space Gym — Dashboard</title>
 <style>
-  body { font-family: -apple-system, sans-serif; max-width: 700px; margin: 24px auto; padding: 0 16px; }
+  body { font-family: -apple-system, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; }
   h2 { margin-bottom: 4px; }
   .section { margin: 20px 0; }
-  button.action { display: block; width: 100%; padding: 14px; margin: 8px 0; background: #222; color: #fff; border: none; border-radius: 6px; text-align: center; font-size: 15px; }
+  button.action { display: block; width: 100%; padding: 14px; margin: 8px 0; background: #222; color: #fff; border: none; border-radius: 6px; text-align: center; font-size: 15px; cursor: pointer; }
   button.action.secondary { background: #eee; color: #222; }
   button.action:disabled { opacity: 0.6; }
   #results { margin-top: 20px; }
@@ -431,8 +360,8 @@ function renderDashboardPage() {
     <button class="action" onclick="runAction('/run/topic-scout', this)">Run Topic Scout</button>
     <button class="action" onclick="runAction('/run/viability-checker', this)">Run Viability Checker</button>
     <button class="action" onclick="runAction('/run/writer', this)">Run Writer</button>
-    <button class="action" onclick="runAction('/run/image-generator', this)">Run Image Generator</button>
-    <button class="action" onclick="runAction('/run/image-qa', this)">Run Image QA</button>
+    <button class="action" onclick="runAction('/run/image-generator', this)">Run Image Generator (FLUX.2)</button>
+    <button class="action" onclick="runAction('/run/image-qa', this)">Run Image QA (blind)</button>
     <button class="action" onclick="runAction('/run/assembler', this)">Run Assembler (publishes live)</button>
   </div>
   <div class="section">
@@ -441,6 +370,7 @@ function renderDashboardPage() {
   </div>
   <div class="section">
     <strong>Inspect data</strong>
+    <button class="action secondary" onclick="runAction('/debug/usage', this)">Daily Neuron budget</button>
     <button class="action secondary" onclick="runAction('/debug/feed-urls', this)">Feed URLs (for Pinterest setup)</button>
     <button class="action secondary" onclick="runAction('/debug/status-counts', this)">Status counts</button>
     <button class="action secondary" onclick="runAction('/debug/topics', this)">Recent topics</button>
@@ -454,18 +384,12 @@ function renderDashboardPage() {
   <div id="results"></div>
 
 <script>
-// Makes any uncaught JS error visible directly on the page — no devtools
-// access needed to debug this on a phone.
-window.onerror = function (message, source, lineno, colno, error) {
+window.onerror = function (message, source, lineno) {
   var el = document.createElement('div');
   el.style.cssText = 'background:#fee;color:#900;padding:10px;border:2px solid #900;margin-bottom:10px;font-size:13px;white-space:pre-wrap';
   el.textContent = 'JS ERROR: ' + message + ' (line ' + lineno + ')';
   document.body.insertBefore(el, document.body.firstChild);
 };
-
-// Generic renderer — works for ANY agent's output shape (current or future),
-// as long as it's a flat-ish object with some array-of-results fields, which
-// is the pattern every agent here follows. No per-agent UI code needed.
 
 function escapeHtml(str) {
   return String(str)
@@ -475,11 +399,6 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-// A "list of search-result-like objects" (anything with a .url on each item)
-// gets rendered as real tappable links + snippet, not flattened to raw JSON
-// text — this is what makes reality_evidence / saturation_evidence usable
-// instead of an unreadable blob. Marked with __html so the table cell knows
-// to output it raw instead of escaping it.
 function isEvidenceList(value) {
   return Array.isArray(value) && value.length > 0 && typeof value[0] === 'object' && value[0] !== null && 'url' in value[0];
 }
@@ -575,10 +494,6 @@ function renderResult(data) {
   return html;
 }
 
-function escapeAttr(str) {
-  return escapeHtml(str).replace(/'/g, '&#39;');
-}
-
 async function loadReviewQueue() {
   var resultsDiv = document.getElementById('results');
   resultsDiv.innerHTML = '<p>Loading review queue…</p>';
@@ -608,25 +523,48 @@ function renderReviewQueue(items) {
     if (item.status === 'qa_failed') {
       badge = '<span style="color:#c00;font-weight:bold">QA FAILED ' + (item.qa_attempts || '') + 'x — needs your judgment</span>';
     } else if (item.status === 'qa_disputed') {
-      badge = '<span style="color:#e67e22;font-weight:bold">QA DISPUTED — Groq and Gemini disagree, your call</span>';
+      badge = '<span style="color:#e67e22;font-weight:bold">QA DISPUTED — Groq and Gemini disagree</span>';
     } else if (item.status === 'caption_mismatch') {
-      badge = '<span style="color:#e67e22;font-weight:bold">CAPTION MISMATCH — promise does not match content</span>';
+      badge = '<span style="color:#e67e22;font-weight:bold">CAPTION FLAGGED — check verification note</span>';
+    } else if (item.status === 'needs_manual_check') {
+      badge = '<span style="color:#06c;font-weight:bold">MANUAL CHECK — viability uncertain</span>';
+    } else if (item.status === 'error_stuck') {
+      badge = '<span style="color:#900;font-weight:bold">STUCK AFTER REPEATED ERRORS</span>';
     } else {
-      badge = '<span style="color:#080">QA passed</span>';
+      badge = '<span style="color:#080;font-weight:bold">Blind QA passed</span>';
     }
     html += '<div style="border:1px solid #ddd;border-radius:8px;padding:12px;margin-bottom:16px">';
-    html += '<img src="/image/' + item.id + '" style="width:100%;max-width:300px;border-radius:6px;display:block;margin-bottom:8px">';
-    html += '<div style="margin-bottom:4px">' + badge + '</div>';
-    html += '<h4 style="margin:4px 0">' + escapeHtml(item.title) + '</h4>';
-    html += '<p style="font-size:13px;color:#555;margin:4px 0">' + escapeHtml(item.category_slug) + '</p>';
-    html += '<p style="font-size:14px;margin:8px 0">' + escapeHtml(bodyText.slice(0, 300)) + (bodyText.length > 300 ? '…' : '') + '</p>';
-    html += '<p style="font-size:13px;color:#555;font-style:italic">' + escapeHtml(item.meta_description || '') + '</p>';
-    if (item.image_qa_notes) {
-      html += '<p style="font-size:12px;color:#777">QA notes: ' + escapeHtml(item.image_qa_notes) + '</p>';
+    html += '<img src="/image/' + item.id + '" style="width:100%;max-width:300px;border-radius:6px;display:block;margin-bottom:8px" onerror="this.style.display=\'none\'">';
+    if (item.pin_title) {
+      html += '<p style="font-size:12px;margin:0 0 6px"><a href="/pin-image/' + item.id + '" target="_blank" rel="noopener">Preview pin graphic</a></p>';
     }
-    html += '<button class="action" style="width:auto;display:inline-block;padding:10px 20px;margin-right:8px" data-topic-id="' + item.id + '" data-decision="approved">Approve</button>';
-    html += '<button class="action secondary" style="width:auto;display:inline-block;padding:10px 20px" data-topic-id="' + item.id + '" data-decision="rejected">Reject</button>';
-    html += '</div>';
+    html += '<div style="margin-bottom:4px">' + badge + '</div>';
+    html += '<h4 style="margin:4px 0">' + escapeHtml(item.title || item.keyword) + '</h4>';
+    html += '<p style="font-size:13px;color:#555;margin:4px 0">' + escapeHtml(item.category_slug) + (item.image_model ? ' · ' + escapeHtml(item.image_model) : '') + '</p>';
+    if (item.visual_spec) {
+      html += '<p style="font-size:12px;color:#444;background:#f7f7f7;padding:6px 8px;border-radius:4px"><strong>Visual spec:</strong> ' + escapeHtml(item.visual_spec) + '</p>';
+    }
+    if (bodyText.trim()) {
+      html += '<p style="font-size:14px;margin:8px 0">' + escapeHtml(bodyText.slice(0, 300)) + (bodyText.length > 300 ? '…' : '') + '</p>';
+    }
+    if (item.rejection_reason) {
+      html += '<p style="font-size:12px;color:#666">Reason: ' + escapeHtml(item.rejection_reason) + '</p>';
+    }
+    if (item.last_error) {
+      html += '<p style="font-size:12px;color:#900">Last error: ' + escapeHtml(item.last_error) + '</p>';
+    }
+    if (item.image_qa_notes) {
+      html += '<p style="font-size:12px;color:#777;white-space:pre-line">QA notes: ' + escapeHtml(item.image_qa_notes) + '</p>';
+    }
+    html += '<div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px">';
+    if (item.status === 'needs_manual_check') {
+      html += '<button class="action secondary" style="width:auto;padding:10px 18px;margin:0" data-topic-id="' + item.id + '" data-decision="retry_viability">Retry Viability</button>';
+    } else {
+      html += '<button class="action" style="width:auto;padding:10px 18px;margin:0" data-topic-id="' + item.id + '" data-decision="approved">Approve</button>';
+      html += '<button class="action secondary" style="width:auto;padding:10px 18px;margin:0" data-topic-id="' + item.id + '" data-decision="retry_image">Retry Image</button>';
+    }
+    html += '<button class="action secondary" style="width:auto;padding:10px 18px;margin:0" data-topic-id="' + item.id + '" data-decision="rejected">Reject</button>';
+    html += '</div></div>';
   });
   resultsDiv.innerHTML = html;
 }
@@ -639,24 +577,18 @@ async function decideReview(topicId, decision) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ topic_id: Number(topicId), decision: decision }),
     });
-    loadReviewQueue(); // refresh the list so the decided item drops off
+    loadReviewQueue();
   } catch (err) {
-    alert('Failed to save decision: ' + err.message);
+    console.error('Failed to save decision:', err.message);
   }
 }
 
-// Event delegation: ONE listener on #results reads data-* attributes instead
-// of each button carrying hand-built inline JS. This is what actually fixes
-// the bug — no nested quotes to get wrong, ever, no matter how many future
-// buttons get added here.
 document.getElementById('results').addEventListener('click', function (e) {
   var btn = e.target.closest('[data-topic-id]');
   if (!btn) return;
   var topicId = btn.getAttribute('data-topic-id');
   var decision = btn.getAttribute('data-decision');
-  if (topicId && decision) {
-    decideReview(topicId, decision);
-  }
+  if (topicId && decision) decideReview(topicId, decision);
 });
 
 async function runAction(url, btn) {
