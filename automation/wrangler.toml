@@ -2,6 +2,8 @@ name = "smallspacegym-automation"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 account_id = "b22f420b6277542d75a2759bef5ca3b6"
+[vars]
+AUTO_APPROVE_QA_PASSED = "true"
 [ai]
 binding = "AI"
 [[d1_databases]]
