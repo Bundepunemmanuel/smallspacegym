@@ -25,7 +25,10 @@ export async function runViabilityChecker(env, { maxAiPerRun = 2, maxStockPerRun
     .prepare(
       `SELECT id, category_slug, keyword FROM topics
        WHERE status = ? AND category_slug NOT IN (${placeholders})
-       ORDER BY id ASC LIMIT ?`
+       ORDER BY CASE WHEN source = 'scout' THEN 0 ELSE 1 END,
+                CASE WHEN source = 'scout' THEN id END DESC,
+                id ASC
+       LIMIT ?`
     )
     .bind(STATUS.PROPOSED, ...stockList, maxAiPerRun)
     .all();
@@ -34,7 +37,10 @@ export async function runViabilityChecker(env, { maxAiPerRun = 2, maxStockPerRun
     .prepare(
       `SELECT id, category_slug, keyword FROM topics
        WHERE status = ? AND category_slug IN (${placeholders})
-       ORDER BY id ASC LIMIT ?`
+       ORDER BY CASE WHEN source = 'scout' THEN 0 ELSE 1 END,
+                CASE WHEN source = 'scout' THEN id END DESC,
+                id ASC
+       LIMIT ?`
     )
     .bind(STATUS.PROPOSED, ...stockList, maxStockPerRun)
     .all();

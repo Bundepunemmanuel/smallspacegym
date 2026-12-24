@@ -268,10 +268,16 @@ export default {
     const cron = event.cron;
     const stepsBySchedule = {
       '0 9 * * *': ['topic_scout', () => runTopicScout(env)],
-      '0 10,14,18,22 * * *': ['viability_checker_wave', () => runViabilityChecker(env, { maxAiPerRun: 2, maxStockPerRun: 1 })],
-      '10 10,14,18,22 * * *': ['writer_wave', () => runWriter(env, { maxAiPerRun: 2, maxStockPerRun: 1 })],
-      '20 10,14,18,22 * * *': ['image_generator_wave', () => runImageGenerator(env, { maxAiPerRun: 2, maxStockPerRun: 1 })],
-      '35 10,14,18,22 * * *': [
+      '0 10,14,18,22 * * *': [
+        'viability_and_writer_wave',
+        async () => {
+          const viabilityResult = await runViabilityChecker(env, { maxAiPerRun: 2, maxStockPerRun: 1 });
+          const writerResult = await runWriter(env, { maxAiPerRun: 2, maxStockPerRun: 1 });
+          return { viability_checker: viabilityResult, writer: writerResult };
+        },
+      ],
+      '15 10,14,18,22 * * *': ['image_generator_wave', () => runImageGenerator(env, { maxAiPerRun: 2, maxStockPerRun: 1 })],
+      '30 10,14,18,22 * * *': [
         'image_qa_and_assembler_wave',
         async () => {
           const qaResult = await runImageQA(env, { batchSize: 3 });

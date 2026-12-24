@@ -14,9 +14,8 @@ database_id = "e1eac6e5-7308-486a-9c97-f40ac7bcb136"
 crons = [
   "0 9 * * *",
   "0 10,14,18,22 * * *",
-  "10 10,14,18,22 * * *",
-  "20 10,14,18,22 * * *",
-  "35 10,14,18,22 * * *",
+  "15 10,14,18,22 * * *",
+  "30 10,14,18,22 * * *",
 ]
 
 # Optional: uncomment after running `npx wrangler r2 bucket create smallspacegym-images`

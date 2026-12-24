@@ -129,7 +129,10 @@ export async function runImageGenerator(
                 pc.reference_image_url, pc.qa_attempts, pc.image_attempts
          FROM topics t JOIN page_content pc ON pc.topic_id = t.id
          WHERE t.status = ? AND t.category_slug NOT IN (${placeholders})
-         ORDER BY t.id ASC LIMIT ?`
+         ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
+                  CASE WHEN t.source = 'scout' THEN t.id END DESC,
+                  t.id ASC
+         LIMIT ?`
       )
       .bind(STATUS.WRITTEN, ...stockList, aiQuota)
       .all();
@@ -143,7 +146,10 @@ export async function runImageGenerator(
                 pc.reference_image_url, pc.qa_attempts, pc.image_attempts
          FROM topics t JOIN page_content pc ON pc.topic_id = t.id
          WHERE t.status = ? AND t.category_slug IN (${placeholders})
-         ORDER BY t.id ASC LIMIT ?`
+         ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
+                  CASE WHEN t.source = 'scout' THEN t.id END DESC,
+                  t.id ASC
+         LIMIT ?`
       )
       .bind(STATUS.WRITTEN, ...stockList, stockQuota)
       .all();

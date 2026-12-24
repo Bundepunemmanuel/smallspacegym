@@ -50,6 +50,22 @@ function truncateAtWordBoundary(text, maxLen = 158) {
   return trimmed.endsWith('.') ? trimmed : `${trimmed}.`;
 }
 
+function getUpcomingSeasonNote() {
+  const peak = new Date(Date.now() + 35 * 24 * 60 * 60 * 1000);
+  const monthName = peak.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' });
+  const m = peak.getUTCMonth() + 1;
+  if (m === 1 || m === 2 || m === 11 || m === 12) {
+    return `Upcoming season (~5 weeks ahead: ${monthName}): winter / fresh-start indoor routines. Reflect this only if it fits naturally.`;
+  }
+  if (m >= 4 && m <= 7) {
+    return `Upcoming season (~5 weeks ahead: ${monthName}): warmer weather / lighter routines / balcony-friendly setups. Reflect this only if it fits naturally.`;
+  }
+  if (m === 8 || m === 9) {
+    return `Upcoming season (~5 weeks ahead: ${monthName}): moving season / back-to-routine resets for renters. Reflect this only if it fits naturally.`;
+  }
+  return `Upcoming season (~5 weeks ahead: ${monthName}): spring/fall transition indoors. Reflect this only if it fits naturally.`;
+}
+
 export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {}) {
   const stockList = Array.from(STOCK_ONLY_CATEGORIES);
   const placeholders = stockList.map(() => '?').join(',');
@@ -58,7 +74,10 @@ export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {
     .prepare(
       `SELECT id, category_slug, keyword, grounding_json FROM topics
        WHERE status = ? AND category_slug NOT IN (${placeholders})
-       ORDER BY id ASC LIMIT ?`
+       ORDER BY CASE WHEN source = 'scout' THEN 0 ELSE 1 END,
+                CASE WHEN source = 'scout' THEN id END DESC,
+                id ASC
+       LIMIT ?`
     )
     .bind(STATUS.VIABLE, ...stockList, maxAiPerRun)
     .all();
@@ -67,7 +86,10 @@ export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {
     .prepare(
       `SELECT id, category_slug, keyword, grounding_json FROM topics
        WHERE status = ? AND category_slug IN (${placeholders})
-       ORDER BY id ASC LIMIT ?`
+       ORDER BY CASE WHEN source = 'scout' THEN 0 ELSE 1 END,
+                CASE WHEN source = 'scout' THEN id END DESC,
+                id ASC
+       LIMIT ?`
     )
     .bind(STATUS.VIABLE, ...stockList, maxStockPerRun)
     .all();
@@ -172,6 +194,7 @@ Respond ONLY with JSON:
 
   let userPrompt = `Category: ${topic.category_slug}
 Raw candidate idea: "${topic.keyword}"
+${getUpcomingSeasonNote()}
 
 Grounding evidence (provider: ${provider}):
 ${groundingLines}`;

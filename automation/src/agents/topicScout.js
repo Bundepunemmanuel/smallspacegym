@@ -14,23 +14,49 @@ const STOP_WORDS = new Set([
   'your', 'that', 'this', 'from', 'at', 'by', 'no', 'how', 'under', 'over', 'into',
 ]);
 
-function getSeasonalContext() {
-  const month = new Date().getMonth() + 1;
+// Pinterest pins typically take 4-6 weeks to get indexed and hit peak saves/clicks.
+// Look ahead 35 days so Topic Scout pitches what renters will be searching when
+// the pin actually peaks (e.g. late Dec -> late Jan resolution/indoor peak).
+function getSeasonalContext(now = new Date()) {
+  const peakDate = new Date(now.getTime() + 35 * 24 * 60 * 60 * 1000);
+  const targetMonth = peakDate.getUTCMonth() + 1;
+  const targetMonthName = peakDate.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' });
+
   const contexts = {
-    1: 'January — New Year resolution season; renewed fitness motivation is a strong, authentic hook right now.',
-    2: 'February — resolution energy is fading for many; "actually stick with it this time" framing can land well.',
-    3: 'Early spring — people are starting to think about outdoor space again as weather improves.',
-    4: 'Early spring — people are starting to think about outdoor space again as weather improves.',
-    5: 'Late spring — balcony, patio, and outdoor-space ideas are especially timely right now.',
-    6: 'Early summer — balcony, patio, and outdoor-space ideas are especially timely right now.',
-    7: 'Summer — outdoor and balcony setups are at their most relevant.',
-    8: 'Late summer — outdoor and balcony setups are still highly relevant.',
-    9: 'September — "back to routine" fresh-start energy, similar to January but smaller.',
-    10: 'Fall — people are moving activity back indoors as weather cools.',
-    11: 'Late fall — indoor, cozy-season framing fits well.',
-    12: 'December — indoor, cozy-season framing fits well; also the run-up to New Year resolution season.',
+    1: 'January peak — New Year resolution and indoor winter workout wave; closet, under-bed, doorframe, and bedroom Pilates corner setups convert strongly.',
+    2: 'February peak — mid-winter indoor consistency; simple "zero-excuse, grab-and-go" small-space setups that stay realistic after initial resolution hype.',
+    3: 'March peak — early spring apartment refresh & decluttering; foldable, hidden, and closet-cleaning home gym setups.',
+    4: 'April peak — spring warmth returning; balcony/patio workout setups and lighter morning stretch corners gain momentum.',
+    5: 'May peak — late spring / outdoor season; balcony gym ideas, doorway setups, and summer-prep apartment toning corners.',
+    6: 'June peak — summer heat & balcony mornings; outdoor balcony setups and quiet indoor air-conditioned corner kits.',
+    7: 'July peak — midsummer outdoor/balcony setups plus heat-friendly compact indoor mat & Pilates corners.',
+    8: 'August peak — late summer moving/lease-change season; strictly zero-drill, move-in/move-out safe gear for renters.',
+    9: 'September peak — back-to-routine fall reset; structured apartment weekday workout corners and compact foldable equipment.',
+    10: 'October peak — cooler weather pushing routines back indoors; indoor bedroom, closet, and doorway setups.',
+    11: 'November peak — late fall cozy indoor workouts and pre-holiday small-space giftable gear setups.',
+    12: 'December peak — winter indoor setups, compact bedroom Pilates corners, and early New Year space-saving prep.',
   };
-  return contexts[month];
+
+  const searchAngles = {
+    1: 'indoor winter new year apartment setup',
+    2: 'indoor compact daily apartment routine setup',
+    3: 'spring declutter hidden apartment storage',
+    4: 'spring apartment balcony indoor setup',
+    5: 'outdoor balcony small apartment workout',
+    6: 'summer balcony apartment workout',
+    7: 'small apartment summer mat corner',
+    8: 'renter move in no drill apartment gym',
+    9: 'fall back to routine small apartment gym',
+    10: 'indoor fall small apartment workout setup',
+    11: 'cozy indoor winter apartment workout gear',
+    12: 'winter indoor small apartment home gym',
+  };
+
+  return {
+    peakMonth: targetMonthName,
+    promptHint: `Pinterest peak window (~5 weeks ahead: ${targetMonthName}): ${contexts[targetMonth]}`,
+    searchSuffix: searchAngles[targetMonth],
+  };
 }
 
 export async function runTopicScout(env, { maxPerCategory = 3 } = {}) {
@@ -69,9 +95,10 @@ async function scoutCategory(env, category, maxPerCategory) {
   const existingKeywords = existing.map((r) => r.keyword);
   const existingPool = existing.flatMap((r) => [r.keyword, r.title].filter(Boolean));
 
+  const seasonal = getSeasonalContext();
   const { results: exaResults, provider } = await webSearch(
     env,
-    `${category.name} setup ideas for renters in a small apartment`,
+    `${category.name} setup ideas for renters ${seasonal.searchSuffix}`,
     8
   );
 
@@ -164,7 +191,7 @@ CRITICAL #2 — CATEGORY FIT: every topic must genuinely match this specific cat
 
 CRITICAL #3 — VISUALIZABILITY: every topic MUST be immediately recognizable in a single candid photo! Pick clear, unmistakable physical objects and placements (e.g., rolling underbed dumbbell bin, over-the-door band strap, folded flat workout bench leaning against a wall, vertical mat corner rack). Reject topics centered on invisible specs, tiny micro-clips, hidden internal mechanisms, or abstract tips that look ambiguous in a photograph.
 
-TIMING (optional): ${getSeasonalContext()} Use only if naturally relevant.
+TIMING (Pinterest ~35-day lead): ${getSeasonalContext().promptHint} Lean toward ideas that fit this upcoming wave when it matches the category naturally (never force fake holiday buzzwords).
 
 Respond ONLY with JSON object: {"candidates": [{"keyword": "...", "rationale": "..."}]}`;
 
