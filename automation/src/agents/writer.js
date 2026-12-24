@@ -33,6 +33,22 @@ const TITLE_EXAMPLES = [
 
 const BANNED_HYPE_RE = /\b(amazing|game[- ]changer|must[- ]have|revolutionary|ultimate|life[- ]changing|insane|incredible|unbelievable)\b/i;
 const SPECIFIC_NUMBER_RE = /(\$\s?\d+|\b\d+\s?(lb|lbs|pound|pounds|kg|kgs|inch|inches|in\.|cm|mm|ft|feet|foot|minutes?|mins?|hours?|hrs?|seconds?|secs?)\b)/i;
+const CONTRADICTORY_SPEC_RE = /\b(dense,\s*low[- ]density|attic space|bamboo[- ]reinforced aluminum|pull\s+(?:live\s+)?bands?\s+(?:off|from)\s+(?:an?\s+)?adhesive)\b/i;
+
+function normalizeHyphens(text) {
+  return String(text || '')
+    .replace(/[\u2010\u2011\u2012\u2212]/g, '-')
+    .replace(/\u202F|\u00A0/g, ' ');
+}
+
+function truncateAtWordBoundary(text, maxLen = 158) {
+  const clean = normalizeHyphens(text).replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, maxLen);
+  const lastBreak = Math.max(sliced.lastIndexOf('. '), sliced.lastIndexOf(' '));
+  const trimmed = (lastBreak > 60 ? sliced.slice(0, lastBreak) : sliced).replace(/[,;:\s-]+$/, '');
+  return trimmed.endsWith('.') ? trimmed : `${trimmed}.`;
+}
 
 export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {}) {
   const stockList = Array.from(STOCK_ONLY_CATEGORIES);
@@ -93,6 +109,9 @@ function findStyleIssues(title, paragraphs) {
   if (hype) issues.push(`contains banned hype word "${hype[0]}"`);
   const num = allText.match(SPECIFIC_NUMBER_RE);
   if (num) issues.push(`contains specific numeric spec/price "${num[0]}"`);
+  const badSpec = allText.match(CONTRADICTORY_SPEC_RE);
+  if (badSpec) issues.push(`contains contradictory/unrealistic claim "${badSpec[0]}"`);
+  if (paragraphs.length < 3) issues.push('must include at least 3 concrete paragraphs');
   if (/\b(I tried|I tested|in my experience|I bought)\b/i.test(allText)) {
     issues.push('contains false first-person testing claim');
   }
@@ -138,6 +157,8 @@ VOICE — match this exactly:
 ${VOICE_EXAMPLES.map((p, i) => `Example ${i + 1}: "${p}"`).join('\n\n')}
 
 Short declarative sentences, second person, dry and confident, NO exclamation marks, NO hype words ("amazing", "game-changer", "must-have", "ultimate"), NO false claims of personal testing ("I tried this"), NO specific dollar prices, weight capacities, exact dimensions, or time estimates.
+Write EXACTLY 3 solid concrete paragraphs covering: (1) how the setup fits into a real apartment, (2) practical mechanics and honest limitations (no invented hybrid materials, no contradictory specs like "dense low-density foam", no assuming regular apartments have exposed attic joists), and (3) what renters should check before buying or setting up. Adhesive hooks and lightweight tension rods are for storage ONLY, never for anchoring exercise load. Use plain ASCII hyphens (-), never special Unicode hyphens.
+Keep "meta_description" under 155 characters as one complete sentence.
 
 TITLE STYLE — match these: ${TITLE_EXAMPLES.map((t) => `"${t}"`).join(', ')}.
 
@@ -169,9 +190,11 @@ ${groundingLines}`;
       'Writer'
     );
 
-    const candidateTitle = typeof written.title === 'string' && written.title.trim() ? written.title.trim() : topic.keyword;
+    const candidateTitle = normalizeHyphens(
+      typeof written.title === 'string' && written.title.trim() ? written.title.trim() : topic.keyword
+    );
     const candidateParagraphs = Array.isArray(written.paragraphs)
-      ? written.paragraphs.filter((p) => typeof p === 'string' && p.trim())
+      ? written.paragraphs.filter((p) => typeof p === 'string' && p.trim()).map(normalizeHyphens)
       : [];
 
     if (!candidateParagraphs.length) {
@@ -184,11 +207,15 @@ ${groundingLines}`;
     userPrompt += `\n\nFIX THESE ISSUES from your previous draft: ${styleIssues.join('; ')}. Rewrite cleanly without them.`;
   }
 
-  const title = typeof written.title === 'string' && written.title.trim() ? written.title.trim() : topic.keyword;
-  const paragraphs = written.paragraphs.filter((p) => typeof p === 'string' && p.trim());
+  const title = normalizeHyphens(
+    typeof written.title === 'string' && written.title.trim() ? written.title.trim() : topic.keyword
+  );
+  const paragraphs = written.paragraphs
+    .filter((p) => typeof p === 'string' && p.trim())
+    .map(normalizeHyphens);
   const metaDescription = typeof written.meta_description === 'string'
-    ? written.meta_description.trim().slice(0, 160)
-    : '';
+    ? truncateAtWordBoundary(written.meta_description, 158)
+    : truncateAtWordBoundary(paragraphs[0] || title, 158);
   const visualSpec = typeof written.visual_spec === 'string' && written.visual_spec.trim()
     ? written.visual_spec.trim()
     : `${topic.keyword} positioned clearly inside a clean, ordinary apartment space, plain unbranded finish.`;

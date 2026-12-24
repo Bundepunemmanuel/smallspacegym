@@ -163,12 +163,14 @@ async function assembleOne(env, topic) {
   const flagshipPath = (category.flagship_url || '').replace(/^\//, '');
 
   const pageHtml = buildPageHtml({
-    title: topic.title,
-    metaDescription: topic.meta_description,
-    bodyHtml: topic.body_html,
-    altText: written.alt_text,
+    title: normalizeHyphens(topic.title),
+    metaDescription: truncateMeta(topic.meta_description || ''),
+    bodyHtml: normalizeHyphens(topic.body_html || ''),
+    altText: normalizeHyphens(written.alt_text || topic.title),
     imageFileName: heroImageFileName,
+    pageUrl,
     flagshipPath,
+    categorySlug: topic.category_slug,
     categoryName: category.name,
     stockCredit: topic.stock_credit || null,
   });
@@ -406,10 +408,42 @@ async function renderPinImageWithCaption(heroImageBase64, lines) {
   return uint8ArrayToBase64(jpegBytes);
 }
 
-function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileName, flagshipPath, categoryName, stockCredit }) {
+function normalizeHyphens(text) {
+  return String(text || '')
+    .replace(/[\u2010\u2011\u2012\u2212]/g, '-')
+    .replace(/\u202F|\u00A0/g, ' ');
+}
+
+function truncateMeta(text, maxLen = 158) {
+  const clean = normalizeHyphens(text).replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, maxLen);
+  const lastBreak = Math.max(sliced.lastIndexOf('. '), sliced.lastIndexOf(' '));
+  const trimmed = (lastBreak > 60 ? sliced.slice(0, lastBreak) : sliced).replace(/[,;:\s-]+$/, '');
+  return trimmed.endsWith('.') ? trimmed : `${trimmed}.`;
+}
+
+const RELATED_BOARDS = [
+  { slug: 'closet-gym', label: 'Closet Corner Gym', file: 'closet-gym.html' },
+  { slug: 'under-bed-storage', label: 'Under-Bed Storage', file: 'under-bed-storage.html' },
+  { slug: 'foldable-equipment', label: 'Foldable Equipment', file: 'foldable-equipment.html' },
+  { slug: 'no-drill-mounts', label: 'No-Drill Wall Mounts', file: 'no-drill-mounts.html' },
+  { slug: 'doorframe-bars', label: 'Door-Frame Bars', file: 'doorframe-bars.html' },
+  { slug: 'balcony-gym', label: 'Balcony Gym', file: 'balcony-gym.html' },
+  { slug: 'pilates-workout-corners', label: 'Pilates & Workout Corners', file: 'pilates-workout-corners.html' },
+];
+
+function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileName, pageUrl, flagshipPath, categorySlug, categoryName, stockCredit }) {
   const creditHtml = stockCredit
     ? `\n  <p class="disclosure-note" style="text-align:center">Photo: ${escapeHtml(stockCredit)}</p>`
     : '';
+  const ogImage = `${SITE_BASE_URL}/images/${imageFileName}`;
+  const extraLinks = RELATED_BOARDS
+    .filter((b) => b.slug !== categorySlug)
+    .slice(0, 3)
+    .map((b) => `      <li><a href="../${b.file}">${escapeHtml(b.label)}</a></li>`)
+    .join('\n');
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -417,6 +451,11 @@ function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileNam
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)} | Small Space Gym</title>
 <meta name="description" content="${escapeHtml(metaDescription || '')}">
+<link rel="canonical" href="${escapeHtml(pageUrl)}">
+<meta property="og:type" content="article">
+<meta property="og:title" content="${escapeHtml(title)} | Small Space Gym">
+<meta property="og:description" content="${escapeHtml(metaDescription || '')}">
+<meta property="og:image" content="${escapeHtml(ogImage)}">
 <link rel="stylesheet" href="../styles.css">
 </head>
 <body>
@@ -424,7 +463,7 @@ function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileNam
 <header class="site">
   <div class="wide">
     <a href="../index.html" class="brand">Small Space Gym</a>
-    <nav class="site"><a href="../index.html">Home</a><a href="../info.html#about">About</a></nav>
+    <nav class="site"><a href="../index.html">Home</a><a href="../info.html#about">About</a><a href="../info.html#privacy">Privacy</a><a href="../info.html#contact">Contact</a></nav>
   </div>
 </header>
 
@@ -434,8 +473,20 @@ function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileNam
 
   ${bodyHtml}
 
-  <p><a href="../${flagshipPath}">&larr; Back to ${escapeHtml(categoryName)}</a></p>
+  <div class="related-links">
+    <h2>More renter-safe setups</h2>
+    <ul>
+      <li><a href="../${flagshipPath}">&larr; Back to ${escapeHtml(categoryName)}</a></li>
+${extraLinks}
+    </ul>
+  </div>
 </div>
+
+<footer class="site">
+  <div class="wrap">
+    <p>© 2026 Small Space Gym · <a href="../index.html">Home</a> · <a href="../info.html#about">About</a> · <a href="../info.html#disclosure">Disclosure</a> · <a href="../info.html#privacy">Privacy</a> · <a href="../info.html#contact">Contact</a></p>
+  </div>
+</footer>
 
 </body>
 </html>`;
