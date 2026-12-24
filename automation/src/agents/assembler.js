@@ -4,9 +4,9 @@
 //    Pinterest pin graphic (images/pins/{cat}-{slug}.jpg, with scrim + caption)
 //  - Strict caption wrapping (max 2 lines, max 22 chars/line) + conservative
 //    0.78 char width ratio so captions NEVER clip off the right edge
-//  - Draws a smooth dark bottom scrim gradient on the RGBA buffer so text is
-//    legible instead of harsh stickers over bright walls (and honors
-//    env.PIN_CAPTION_OVERLAY === 'false' to publish clean photo-only pins)
+//  - Renders bold ALL-CAPS white Montserrat ExtraBold captions dead-centered
+//    over a smooth dark bottom scrim via @cf-wasm/resvg/workerd (no black
+//    border boxes; honors env.PIN_CAPTION_OVERLAY === 'false' for clean pins)
 //  - Fails CLOSED in verifyCaptionPromise when GEMINI_API_KEY is missing
 //  - Stores final pin image so /pin-image/:id shows the exact published graphic
 //  - Atomic status update: marks PUBLISHED only after all GitHub commits succeed
@@ -14,6 +14,8 @@
 import {
   STATUS,
   DAILY_POSTING_CAP,
+  PIN_WIDTH,
+  PIN_HEIGHT,
   buildFilePath,
   buildUrl,
   deriveHeroImageFileName,
@@ -23,13 +25,16 @@ import {
 import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { askGeminiForJSON } from '../lib/gemini.js';
 import { commitFileToGitHub, utf8ToBase64 } from '../lib/github.js';
-import { loadImageBase64, saveImage, base64ToUint8Array, uint8ArrayToBase64 } from '../lib/storage.js';
+import { loadImageBase64, saveImage, uint8ArrayToBase64 } from '../lib/storage.js';
 import { enqueueForReview, recordTopicError } from '../lib/usage.js';
 import { logRun } from '../lib/log.js';
-import { PhotonImage, draw_text_with_border } from '@cf-wasm/photon/workerd';
+import { PhotonImage } from '@cf-wasm/photon/workerd';
+import { Resvg } from '@cf-wasm/resvg/workerd';
 
 const MAX_CAPTION_CHARS_PER_LINE = 22;
 const MAX_CAPTION_LINES = 2;
+const CAPTION_FONT_URL = 'https://cdn.jsdelivr.net/fontsource/fonts/montserrat@latest/latin-800-normal.ttf';
+let cachedFontBuffer = null;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -144,7 +149,7 @@ async function assembleOne(env, topic) {
   // Step 3 — Build separate Pinterest pin graphic (clean hero image stays untouched)
   const overlayEnabled = String(env.PIN_CAPTION_OVERLAY || 'true').toLowerCase() !== 'false';
   const pinImageBase64 = overlayEnabled
-    ? drawCaptionOnPinImage(heroImageBase64, captionLines.lines)
+    ? await renderPinImageWithCaption(heroImageBase64, captionLines.lines)
     : heroImageBase64;
 
   // Save pin preview image for dashboard inspection
@@ -218,8 +223,15 @@ HARD LENGTH LIMIT:
 - Maximum 20 characters per line (spaces included!)
 - Total under 40 characters
 
-OPEN LOOP, HONEST: create curiosity answered by the actual page — never closed-loop spoilers, never bait-and-switch.
-Examples: "WHAT HOLDS THAT UP?" / "UNDER THE COAT ROD" / "NO DRILL. NO MARKS."
+STYLE — tight, punchy 2-line ALL-CAPS contrast hooks (often ending each line with a period):
+Examples:
+- "FULL BODYWEIGHT.\\nNOT YOUR DEPOSIT."
+- "NO SCREWS.\\nZERO HOLES."
+- "NO GYM.\\nNO EXCUSE LEFT."
+- "FOLDS FLAT.\\nOUT OF SIGHT."
+- "QUIT THE GEAR,\\nNOT THE HABIT"
+
+HONESTY: every claim must be backed by the actual page content — no bait-and-switch.
 
 Also write a one-sentence pin description, and literal accessibility alt_text describing what is visibly in the photo (NOT the caption).${extraConstraint ? `\n\n${extraConstraint}` : ''}
 
@@ -312,73 +324,85 @@ export function wrapCaptionLines(rawText, maxChars = MAX_CAPTION_CHARS_PER_LINE,
   return { lines, overflowed };
 }
 
-// Draws a smooth dark translucent gradient scrim across the bottom of the pin
-// so white caption text is crisp and readable instead of floating black stickers.
-function applyBottomScrim(image, scrimHeightRatio = 0.28, maxAlpha = 0.78) {
-  const width = image.get_width();
-  const height = image.get_height();
-  const pixels = image.get_raw_pixels(); // RGBA Uint8Array
-  const startY = Math.floor(height * (1 - scrimHeightRatio));
-  const span = Math.max(1, height - startY);
+async function getCaptionFontBuffer() {
+  if (cachedFontBuffer) return cachedFontBuffer;
 
-  for (let y = startY; y < height; y++) {
-    const t = (y - startY) / span;
-    // Ease-in curve so the transition disappears softly into the photo
-    const alpha = t * t * maxAlpha;
-    const inv = 1 - alpha;
-    const rTint = 16 * alpha;
-    const gTint = 16 * alpha;
-    const bTint = 14 * alpha;
-
-    const rowOffset = y * width * 4;
-    for (let x = 0; x < width; x++) {
-      const i = rowOffset + x * 4;
-      pixels[i] = Math.round(pixels[i] * inv + rTint);
-      pixels[i + 1] = Math.round(pixels[i + 1] * inv + gTint);
-      pixels[i + 2] = Math.round(pixels[i + 2] * inv + bTint);
-    }
+  const res = await fetch(CAPTION_FONT_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch caption font (${res.status}) from ${CAPTION_FONT_URL}`);
   }
-
-  return new PhotonImage(pixels, width, height);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.byteLength < 1024) {
+    throw new Error(`Fetched caption font looks invalid (${bytes.byteLength} bytes)`);
+  }
+  cachedFontBuffer = bytes;
+  return cachedFontBuffer;
 }
 
-function drawCaptionOnPinImage(imageBase64, lines) {
-  const inputBytes = base64ToUint8Array(imageBase64);
-  const rawImage = PhotonImage.new_from_byteslice(inputBytes);
-  const image = applyBottomScrim(rawImage, 0.28, 0.82);
-  rawImage.free();
+function escapeXml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
 
-  const imgWidth = image.get_width();
-  const imgHeight = image.get_height();
+// Composites the clean hero JPEG with a smooth bottom dark scrim and bold,
+// dead-centered Montserrat ExtraBold ALL-CAPS white caption (no black boxes).
+async function renderPinImageWithCaption(heroImageBase64, lines) {
+  const cleanLines = lines.map((l) => String(l || '').trim()).filter(Boolean).slice(0, MAX_CAPTION_LINES);
+  if (!cleanLines.length) return heroImageBase64;
 
-  const cleanLines = lines.filter((l) => l.trim().length > 0).slice(0, MAX_CAPTION_LINES);
-  const margin = Math.round(imgWidth * 0.08);
-  const maxTextWidth = imgWidth - margin * 2;
-  const charWidthRatio = 0.78; // deliberately conservative for bold ALL-CAPS Photon glyphs
-  const maxFontSize = Math.round(imgWidth * 0.068);
-  const minFontSize = Math.round(imgWidth * 0.032);
+  const fontBuffer = await getCaptionFontBuffer();
 
-  let fontSize = maxFontSize;
-  for (const line of cleanLines) {
-    const needed = Math.floor(maxTextWidth / Math.max(1, line.length * charWidthRatio));
-    fontSize = Math.min(fontSize, needed);
-  }
-  fontSize = Math.max(fontSize, minFontSize);
+  const maxChars = Math.max(...cleanLines.map((l) => l.length), 1);
+  const fontSize = Math.min(82, Math.max(46, Math.floor(880 / (maxChars * 0.68))));
+  const lineHeight = Math.round(fontSize * 1.12);
+  const bottomPad = 68;
+  const firstY = PIN_HEIGHT - bottomPad - (cleanLines.length - 1) * lineHeight;
+  const centerX = Math.round(PIN_WIDTH / 2);
+  const scrimTop = Math.round(PIN_HEIGHT * 0.66);
+  const scrimHeight = PIN_HEIGHT - scrimTop;
 
-  const lineHeight = Math.round(fontSize * 1.85);
-  const totalHeight = cleanLines.length * lineHeight;
-  const startY = imgHeight - totalHeight - Math.round(imgHeight * 0.055);
+  const textElements = cleanLines
+    .map(
+      (line, i) =>
+        `<text x="${centerX}" y="${firstY + i * lineHeight}" text-anchor="middle" font-family="Montserrat" font-weight="800" font-size="${fontSize}" letter-spacing="1" fill="#FFFFFF" filter="url(#shadow)">${escapeXml(line)}</text>`
+    )
+    .join('\n  ');
 
-  cleanLines.forEach((line, i) => {
-    const estWidth = line.length * fontSize * charWidthRatio;
-    const x = Math.max(margin, Math.round((imgWidth - estWidth) / 2));
-    const y = Math.round(startY + i * lineHeight);
-    draw_text_with_border(image, line, x, y, fontSize);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${PIN_WIDTH}" height="${PIN_HEIGHT}" viewBox="0 0 ${PIN_WIDTH} ${PIN_HEIGHT}">
+  <defs>
+    <linearGradient id="scrim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#000000" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.82"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-20%" width="120%" height="150%">
+      <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#000000" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+  <image href="data:image/jpeg;base64,${heroImageBase64}" x="0" y="0" width="${PIN_WIDTH}" height="${PIN_HEIGHT}" preserveAspectRatio="xMidYMid slice"/>
+  <rect x="0" y="${scrimTop}" width="${PIN_WIDTH}" height="${scrimHeight}" fill="url(#scrim)"/>
+  ${textElements}
+</svg>`;
+
+  const resvg = await Resvg.async(svg, {
+    fitTo: { mode: 'width', value: PIN_WIDTH },
+    font: {
+      loadSystemFonts: false,
+      fontBuffers: [fontBuffer],
+      defaultFontFamily: 'Montserrat',
+    },
   });
 
-  const outputBytes = image.get_bytes_jpeg(85);
-  image.free();
-  return uint8ArrayToBase64(outputBytes);
+  const pngBytes = resvg.render().asPng();
+  const photonImg = PhotonImage.new_from_byteslice(pngBytes);
+  const jpegBytes = photonImg.get_bytes_jpeg(86);
+  photonImg.free();
+
+  return uint8ArrayToBase64(jpegBytes);
 }
 
 function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileName, flagshipPath, categoryName }) {

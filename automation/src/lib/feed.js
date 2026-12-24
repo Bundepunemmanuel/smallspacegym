@@ -36,7 +36,7 @@ export async function renderFeedXml(env, boardSlug) {
     <title>${escapeXml(item.title)}</title>
     <link>${escapeXml(item.url)}</link>
     <description>${escapeXml(item.pin_description || item.meta_description || '')}</description>
-    <media:content url="${escapeXml(pinImageUrl)}" medium="image" width="${PIN_WIDTH}" height="${PIN_HEIGHT}" />
+    <media:content url="${escapeXml(pinImageUrl)}" type="image/jpeg" medium="image" width="${PIN_WIDTH}" height="${PIN_HEIGHT}" />
     <guid isPermaLink="true">${escapeXml(item.url)}</guid>
     <pubDate>${pubDate}</pubDate>
   </item>`;

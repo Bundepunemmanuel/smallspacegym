@@ -1,0 +1,8 @@
+automation/
+server.js
+package.json
+package-lock.json
+bun.lock
+metadata.json
+.env.example
+public/
