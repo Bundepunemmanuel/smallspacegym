@@ -23,11 +23,13 @@ export async function runViabilityChecker(env, { maxAiPerRun = 2, maxStockPerRun
 
   const { results: aiPending } = await env.DB
     .prepare(
-      `SELECT id, category_slug, keyword FROM topics
-       WHERE status = ? AND category_slug NOT IN (${placeholders})
-       ORDER BY CASE WHEN source = 'scout' THEN 0 ELSE 1 END,
-                CASE WHEN source = 'scout' THEN id END DESC,
-                id ASC
+      `SELECT t.id, t.category_slug, t.keyword
+       FROM topics t
+       JOIN categories c ON c.slug = t.category_slug
+       WHERE t.status = ? AND c.validated = 1 AND t.category_slug NOT IN (${placeholders})
+       ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
+                CASE WHEN t.source = 'scout' THEN t.id END DESC,
+                t.id ASC
        LIMIT ?`
     )
     .bind(STATUS.PROPOSED, ...stockList, maxAiPerRun)
@@ -35,11 +37,13 @@ export async function runViabilityChecker(env, { maxAiPerRun = 2, maxStockPerRun
 
   const { results: stockPending } = await env.DB
     .prepare(
-      `SELECT id, category_slug, keyword FROM topics
-       WHERE status = ? AND category_slug IN (${placeholders})
-       ORDER BY CASE WHEN source = 'scout' THEN 0 ELSE 1 END,
-                CASE WHEN source = 'scout' THEN id END DESC,
-                id ASC
+      `SELECT t.id, t.category_slug, t.keyword
+       FROM topics t
+       JOIN categories c ON c.slug = t.category_slug
+       WHERE t.status = ? AND c.validated = 1 AND t.category_slug IN (${placeholders})
+       ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
+                CASE WHEN t.source = 'scout' THEN t.id END DESC,
+                t.id ASC
        LIMIT ?`
     )
     .bind(STATUS.PROPOSED, ...stockList, maxStockPerRun)

@@ -13,6 +13,10 @@ const JPEG_QUALITY = 84;
 const MIN_KEYED_RESULTS_BEFORE_NOKEY = 3;
 const BOT_USER_AGENT = 'smallspacegym-automation-worker/1.0 (https://smallspacegym.vercel.app)';
 
+const FITNESS_INCLUDE_RE = /\b(pilates|yoga|mat|fitness|workout|exercise|gym|dumbbell|dumbbells|weight|weights|resistance|band|bands|stretch|stretching|kettlebell|treadmill|walking pad|roller|ankle|toning|sport|sports|training|cardio|core|wellness|activewear)\b/i;
+const SPECIFIC_GEAR_RE = /\b(pilates|yoga|dumbbell|dumbbells|kettlebell|resistance band|foam roller|yoga mat|walking pad)\b/i;
+const OFFTOPIC_EXCLUDE_RE = /\b(street|sidewalk|asphalt|highway|car|cars|traffic|boot|boots|heel|heels|suit|office|wedding|bride|flower|bouquet|restaurant|kitchen|cooking|food|coffee|laptop|desk|cat|dog|beach|ocean|mountain|building|skyscraper|architecture|combat|monochrome portrait)\b/i;
+
 export function getConfiguredStockProviders(env) {
   const providers = [];
   if (env.PEXELS_API_KEY) providers.push('pexels');
@@ -23,7 +27,28 @@ export function getConfiguredStockProviders(env) {
   return providers;
 }
 
-export async function searchStockPhotos(env, query, { perPage = 10, excludedUrls = new Set() } = {}) {
+function getMetaText(item) {
+  return String(item.metaText || '').replace(/\s+/g, ' ').trim();
+}
+
+function isOfftopicCandidate(item) {
+  const meta = getMetaText(item);
+  if (!meta) return false;
+  return OFFTOPIC_EXCLUDE_RE.test(meta) && !SPECIFIC_GEAR_RE.test(meta);
+}
+
+function countFitnessMatches(meta) {
+  if (!meta) return 0;
+  const globalRe = new RegExp(FITNESS_INCLUDE_RE.source, 'gi');
+  const matches = meta.match(globalRe);
+  return matches ? new Set(matches.map((m) => m.toLowerCase())).size : 0;
+}
+
+export async function searchStockPhotos(
+  env,
+  query,
+  { perPage = 15, excludedUrls = new Set(), requireFitnessContext = false } = {}
+) {
   const keyedProviders = [];
   if (env.PEXELS_API_KEY) keyedProviders.push('pexels');
   if (env.UNSPLASH_ACCESS_KEY) keyedProviders.push('unsplash');
@@ -56,7 +81,8 @@ export async function searchStockPhotos(env, query, { perPage = 10, excludedUrls
   }
 
   // 2. Fall back to no-API-key providers when keyed providers are absent or sparse
-  if (all.length < MIN_KEYED_RESULTS_BEFORE_NOKEY) {
+  const viableKeyedCount = all.filter((item) => !isOfftopicCandidate(item)).length;
+  if (viableKeyedCount < MIN_KEYED_RESULTS_BEFORE_NOKEY) {
     const shortQuery = shortenQueryForNoKey(query);
 
     providersUsed.push('openverse');
@@ -83,9 +109,21 @@ export async function searchStockPhotos(env, query, { perPage = 10, excludedUrls
     return true;
   });
 
-  // Prefer keyed modern stock first, then vertical/portrait photos closest to 2:3
+  // Filter out clear off-topic scenes; when requireFitnessContext is true,
+  // also require at least one fitness keyword whenever the provider supplies tags/alt text.
+  const filtered = deduped.filter((item) => {
+    if (isOfftopicCandidate(item)) return false;
+    if (!requireFitnessContext) return true;
+    const meta = getMetaText(item);
+    if (!meta) return true;
+    return FITNESS_INCLUDE_RE.test(meta);
+  });
+
+  // Prefer keyed modern stock with strong fitness tag match first, then vertical/portrait photos closest to 2:3
   const providerRank = { pexels: 0, unsplash: 0, pixabay: 0, openverse: 1, wikimedia: 2 };
-  deduped.sort((a, b) => {
+  filtered.sort((a, b) => {
+    const fitnessDiff = countFitnessMatches(getMetaText(b)) - countFitnessMatches(getMetaText(a));
+    if (fitnessDiff !== 0) return fitnessDiff;
     const rankDiff = (providerRank[a.provider] ?? 3) - (providerRank[b.provider] ?? 3);
     if (rankDiff !== 0) return rankDiff;
     const ratioScore = (item) => {
@@ -95,7 +133,7 @@ export async function searchStockPhotos(env, query, { perPage = 10, excludedUrls
     return ratioScore(a) - ratioScore(b);
   });
 
-  return { candidates: deduped, providers: providersUsed, errors };
+  return { candidates: filtered, providers: providersUsed, errors };
 }
 
 // Openverse & Wikimedia return 0 results on long 6-word prompts; keep the 3 most concrete words.
@@ -125,6 +163,7 @@ async function searchPexels(apiKey, query, perPage) {
     credit: p.photographer ? `${p.photographer} via Pexels` : 'Pexels',
     width: Number(p.width) || 0,
     height: Number(p.height) || 0,
+    metaText: p.alt || '',
   }));
 }
 
@@ -147,6 +186,7 @@ async function searchUnsplash(accessKey, query, perPage) {
     credit: p.user?.name ? `${p.user.name} via Unsplash` : 'Unsplash',
     width: Number(p.width) || 0,
     height: Number(p.height) || 0,
+    metaText: [p.alt_description, p.description].filter(Boolean).join(' '),
   }));
 }
 
@@ -164,6 +204,7 @@ async function searchPixabay(apiKey, query, perPage) {
     credit: p.user ? `${p.user} via Pixabay` : 'Pixabay',
     width: Number(p.imageWidth) || 0,
     height: Number(p.imageHeight) || 0,
+    metaText: p.tags || '',
   }));
 }
 
@@ -179,6 +220,7 @@ async function searchOpenverse(query, perPage) {
   const results = Array.isArray(data.results) ? data.results : [];
   return results.map((p) => {
     const lic = p.license ? `CC ${String(p.license).toUpperCase()}${p.license_version ? ' ' + p.license_version : ''}` : 'CC';
+    const tags = Array.isArray(p.tags) ? p.tags.map((t) => (typeof t === 'string' ? t : t?.name)).filter(Boolean) : [];
     return {
       provider: 'openverse',
       id: String(p.id),
@@ -187,6 +229,7 @@ async function searchOpenverse(query, perPage) {
       credit: p.creator ? `${p.creator} (${lic}) via Openverse` : `${lic} via Openverse`,
       width: Number(p.width) || 0,
       height: Number(p.height) || 0,
+      metaText: [p.title, ...tags].filter(Boolean).join(' '),
     };
   });
 }
@@ -218,6 +261,10 @@ async function searchWikimediaCommons(query, perPage) {
     const rawArtist = info.extmetadata?.Artist?.value || '';
     const artist = rawArtist.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
     const license = info.extmetadata?.LicenseShortName?.value || 'CC';
+    const metaText = [page.title, info.extmetadata?.ObjectName?.value, info.extmetadata?.ImageDescription?.value]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/<[^>]+>/g, ' ');
     out.push({
       provider: 'wikimedia',
       id: String(page.pageid),
@@ -226,6 +273,7 @@ async function searchWikimediaCommons(query, perPage) {
       credit: artist ? `${artist.slice(0, 60)} (${license}) via Wikimedia Commons` : `${license} via Wikimedia Commons`,
       width: Number(info.thumbwidth) || width,
       height: Number(info.thumbheight) || height,
+      metaText,
     });
   }
   return out;

@@ -31,6 +31,7 @@ const TITLE_EXAMPLES = [
   'The One Spec Most Listings Skip',
 ];
 
+const TITLE_EXAMPLE_SET = new Set(TITLE_EXAMPLES.map((t) => normalizeHyphens(t).toLowerCase().trim()));
 const BANNED_HYPE_RE = /\b(amazing|game[- ]changer|must[- ]have|revolutionary|ultimate|life[- ]changing|insane|incredible|unbelievable)\b/i;
 const SPECIFIC_NUMBER_RE = /(\$\s?\d+|\b\d+\s?(lb|lbs|pound|pounds|kg|kgs|inch|inches|in\.|cm|mm|ft|feet|foot|minutes?|mins?|hours?|hrs?|seconds?|secs?)\b)/i;
 const CONTRADICTORY_SPEC_RE = /\b(dense,\s*low[- ]density|attic space|bamboo[- ]reinforced aluminum|pull\s+(?:live\s+)?bands?\s+(?:off|from)\s+(?:an?\s+)?adhesive)\b/i;
@@ -72,11 +73,13 @@ export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {
 
   const { results: aiPending } = await env.DB
     .prepare(
-      `SELECT id, category_slug, keyword, grounding_json FROM topics
-       WHERE status = ? AND category_slug NOT IN (${placeholders})
-       ORDER BY CASE WHEN source = 'scout' THEN 0 ELSE 1 END,
-                CASE WHEN source = 'scout' THEN id END DESC,
-                id ASC
+      `SELECT t.id, t.category_slug, t.keyword, t.grounding_json
+       FROM topics t
+       JOIN categories c ON c.slug = t.category_slug
+       WHERE t.status = ? AND c.validated = 1 AND t.category_slug NOT IN (${placeholders})
+       ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
+                CASE WHEN t.source = 'scout' THEN t.id END DESC,
+                t.id ASC
        LIMIT ?`
     )
     .bind(STATUS.VIABLE, ...stockList, maxAiPerRun)
@@ -84,11 +87,13 @@ export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {
 
   const { results: stockPending } = await env.DB
     .prepare(
-      `SELECT id, category_slug, keyword, grounding_json FROM topics
-       WHERE status = ? AND category_slug IN (${placeholders})
-       ORDER BY CASE WHEN source = 'scout' THEN 0 ELSE 1 END,
-                CASE WHEN source = 'scout' THEN id END DESC,
-                id ASC
+      `SELECT t.id, t.category_slug, t.keyword, t.grounding_json
+       FROM topics t
+       JOIN categories c ON c.slug = t.category_slug
+       WHERE t.status = ? AND c.validated = 1 AND t.category_slug IN (${placeholders})
+       ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
+                CASE WHEN t.source = 'scout' THEN t.id END DESC,
+                t.id ASC
        LIMIT ?`
     )
     .bind(STATUS.VIABLE, ...stockList, maxStockPerRun)
@@ -123,8 +128,15 @@ export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {
   return summary;
 }
 
-function findStyleIssues(title, paragraphs) {
+function findStyleIssues(title, paragraphs, { visualSpec = '', categorySlug = '', existingTitles = new Set() } = {}) {
   const issues = [];
+  const normTitle = normalizeHyphens(title).toLowerCase().trim();
+  if (TITLE_EXAMPLE_SET.has(normTitle)) {
+    issues.push(`copied an example title verbatim ("${title}") — invent a distinct title naming this setup`);
+  } else if (existingTitles.has(normTitle)) {
+    issues.push(`title "${title}" duplicates an existing topic in ${categorySlug} — pick an original title`);
+  }
+
   const allText = `${title}\n${paragraphs.join('\n')}`;
   if (allText.includes('!')) issues.push('contains exclamation mark');
   const hype = allText.match(BANNED_HYPE_RE);
@@ -137,6 +149,15 @@ function findStyleIssues(title, paragraphs) {
   if (/\b(I tried|I tested|in my experience|I bought)\b/i.test(allText)) {
     issues.push('contains false first-person testing claim');
   }
+
+  if (visualSpec && (categorySlug === 'doorframe-bars' || categorySlug === 'no-drill-mounts')) {
+    const positiveSpec = String(visualSpec).replace(/\b(?:no|without)\s+(?:visible\s+)?(?:screws?|bolts?|flanges?|wall plates?|brackets?|drilling)\b/gi, '');
+    const forbiddenHw = positiveSpec.match(/\b(screws?|flanges?|bolted|wall plates?|drilled)\b/i);
+    if (forbiddenHw) {
+      issues.push(`visual_spec mentions "${forbiddenHw[0]}" which contradicts no-drill/doorframe rules`);
+    }
+  }
+
   return issues;
 }
 
@@ -163,6 +184,15 @@ async function resolveGrounding(env, topic) {
 }
 
 async function writeOne(env, topic) {
+  const { results: existingRows } = await env.DB
+    .prepare(`SELECT title FROM topics WHERE category_slug = ? AND id != ? AND title IS NOT NULL`)
+    .bind(topic.category_slug, topic.id)
+    .all();
+  const existingTitlesList = Array.from(
+    new Set((existingRows || []).map((r) => normalizeHyphens(r.title).trim()).filter(Boolean))
+  );
+  const existingTitleSet = new Set(existingTitlesList.map((t) => t.toLowerCase()));
+
   const { results: groundingResults, provider } = await resolveGrounding(env, topic);
   const groundingLines = groundingResults.length
     ? groundingResults
@@ -178,16 +208,16 @@ async function writeOne(env, topic) {
 VOICE — match this exactly:
 ${VOICE_EXAMPLES.map((p, i) => `Example ${i + 1}: "${p}"`).join('\n\n')}
 
-Short declarative sentences, second person, dry and confident, NO exclamation marks, NO hype words ("amazing", "game-changer", "must-have", "ultimate"), NO false claims of personal testing ("I tried this"), NO specific dollar prices, weight capacities, exact dimensions, or time estimates.
-Write EXACTLY 3 solid concrete paragraphs covering: (1) how the setup fits into a real apartment, (2) practical mechanics and honest limitations (no invented hybrid materials, no contradictory specs like "dense low-density foam", no assuming regular apartments have exposed attic joists), and (3) what renters should check before buying or setting up. Adhesive hooks and lightweight tension rods are for storage ONLY, never for anchoring exercise load. Use plain ASCII hyphens (-), never special Unicode hyphens.
+Short declarative sentences, second person, dry and confident, NO exclamation marks, NO hype words ("amazing", "game-changer", "must-have", "ultimate"), NO false claims of personal testing ("I tried this"), NO specific dollar prices, weight capacities, exact dimensions, or time estimates. Keep gear references generic and unbranded (do NOT name brands like Rogue, Stamina, Peloton, or Bowflex).
+Write EXACTLY 3 solid concrete paragraphs covering: (1) how the setup fits into a real apartment, (2) practical mechanics and honest limitations (no invented hybrid materials, no contradictory specs like "dense low-density foam", no assuming regular apartments have exposed attic joists, no mixing tension bars with steel floor flanges or bolted plates), and (3) what renters should check before buying or setting up. Adhesive hooks and lightweight tension rods are for storage ONLY, never for anchoring exercise load. Use plain ASCII hyphens (-), never special Unicode hyphens.
 Keep "meta_description" under 155 characters as one complete sentence.
 
-TITLE STYLE — match these: ${TITLE_EXAMPLES.map((t) => `"${t}"`).join(', ')}.
+TITLE STYLE — write an original 4-to-7-word title that names THIS specific object or placement (similar cadence to: ${TITLE_EXAMPLES.map((t) => `"${t}"`).join(', ')}). CRITICAL: NEVER copy any of those example titles word-for-word, and NEVER reuse a title already taken in this category.
 
 ALSO REQUIRED — "visual_spec": write a 2-3 sentence LITERAL, plain physical description of what this exact gym product/setup looks like for a photographer:
 - Exact silhouette, material, color, and main components
-- Precisely how and where it rests or attaches (e.g., "black steel horizontal bar wedged horizontally between painted white door jambs with rubber end caps — NO screws or wall plates", "low matte-black fabric-lined rolling tray sitting directly beneath a wooden bed frame clearance")
-- Keep it 100% factual and concrete. NO decorative props (no water bottles, no towels, no books, no plants), NO blog prose, NO buzzwords.
+- Precisely how and where it rests or attaches (e.g., "matte-black steel bar wedged horizontally between painted white door jambs with rubber end caps", "low matte-black fabric-lined rolling tray sitting directly beneath a wooden bed frame clearance")
+- Keep it 100% factual and concrete, unbranded. NO screws/flanges/wall plates for doorframe-bars or no-drill-mounts, NO decorative props (no water bottles, no towels, no books, no plants), NO blog prose, NO buzzwords.
 
 Respond ONLY with JSON:
 {"title": "...", "paragraphs": ["...", "...", "..."], "meta_description": "...", "visual_spec": "..."}`;
@@ -195,7 +225,7 @@ Respond ONLY with JSON:
   let userPrompt = `Category: ${topic.category_slug}
 Raw candidate idea: "${topic.keyword}"
 ${getUpcomingSeasonNote()}
-
+${existingTitlesList.length ? `\nTitles ALREADY used in ${topic.category_slug} (DO NOT reuse or imitate):\n${existingTitlesList.slice(-40).map((t) => `- ${t}`).join('\n')}\n` : ''}
 Grounding evidence (provider: ${provider}):
 ${groundingLines}`;
 
@@ -224,7 +254,11 @@ ${groundingLines}`;
       throw new Error('Groq returned no usable paragraphs');
     }
 
-    styleIssues = findStyleIssues(candidateTitle, candidateParagraphs);
+    styleIssues = findStyleIssues(candidateTitle, candidateParagraphs, {
+      visualSpec: typeof written.visual_spec === 'string' ? written.visual_spec : '',
+      categorySlug: topic.category_slug,
+      existingTitles: existingTitleSet,
+    });
     if (!styleIssues.length) break;
 
     userPrompt += `\n\nFIX THESE ISSUES from your previous draft: ${styleIssues.join('; ')}. Rewrite cleanly without them.`;

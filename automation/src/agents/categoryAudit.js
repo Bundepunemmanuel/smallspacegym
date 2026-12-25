@@ -63,7 +63,7 @@ You are given TWO separate things — judge them separately:
 1. Autocomplete evidence for the BROAD core term (e.g. "backyard gym"). This phrase is intentionally broad, since narrow multi-word phrases never show autocomplete evidence regardless of whether real demand exists for the niche — judge general demand/interest in this space from the broad term, and specifically look for any suggestions hinting at small-space, apartment, renter, or similar modifiers as a sign the niche angle already has visible interest.
 2. Search results for the NARROWER renter-safe/small-space angle specifically. Use this only to judge whether that specific angle is already saturated with strong dedicated content — not to judge general demand.
 
-Decide if "${cat.name}" is worth adding for the renter-safe/small-space angle specifically — not generic content aimed at homeowners with a full garage/basement/yard to convert, which is a much more common, differently-targeted category.
+Decide if "${cat.name}" is worth adding for the apartment-renter small-space angle specifically — NOT generic homeowner spaces with a private two-car garage or full basement to convert (most apartment renters lack private garages/basements, so unless there is strong evidence of a dedicated small-space renter niche AND it avoids permanent hardware, say "not_yet").
 
 Respond ONLY with JSON: {"verdict": "validated" | "not_yet", "reason": "two or three sentences"}`;
 
@@ -85,9 +85,10 @@ ${resultLines}`;
   const status = verdict.verdict === 'validated' ? 'validated' : 'not_yet';
   const reason = typeof verdict.reason === 'string' ? verdict.reason : '(no reason given)';
 
-  if (status === 'validated') {
-    await env.DB.prepare(`UPDATE categories SET validated = 1 WHERE slug = ?`).bind(cat.slug).run();
-  }
+  await env.DB
+    .prepare(`UPDATE categories SET validated = ? WHERE slug = ?`)
+    .bind(status === 'validated' ? 1 : 0, cat.slug)
+    .run();
 
   return {
     verdict: status,

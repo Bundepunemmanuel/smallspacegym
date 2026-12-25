@@ -67,6 +67,10 @@ export async function runTopicScout(env, { maxPerCategory = 3 } = {}) {
   const summary = [];
 
   for (const category of categories) {
+    if (!CATEGORY_CONSTRAINTS[category.slug]) {
+      summary.push({ category: category.slug, skipped: 'no_category_constraint_configured' });
+      continue;
+    }
     try {
       const { inserted, skippedDupes, provider } = await scoutCategory(env, category, maxPerCategory);
       summary.push({

@@ -127,8 +127,10 @@ export async function runImageGenerator(
       .prepare(
         `SELECT t.id, t.category_slug, t.title, pc.body_html, pc.visual_spec,
                 pc.reference_image_url, pc.qa_attempts, pc.image_attempts
-         FROM topics t JOIN page_content pc ON pc.topic_id = t.id
-         WHERE t.status = ? AND t.category_slug NOT IN (${placeholders})
+         FROM topics t
+         JOIN page_content pc ON pc.topic_id = t.id
+         JOIN categories c ON c.slug = t.category_slug
+         WHERE t.status = ? AND c.validated = 1 AND t.category_slug NOT IN (${placeholders})
          ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
                   CASE WHEN t.source = 'scout' THEN t.id END DESC,
                   t.id ASC
@@ -144,8 +146,10 @@ export async function runImageGenerator(
       .prepare(
         `SELECT t.id, t.category_slug, t.title, pc.body_html, pc.visual_spec,
                 pc.reference_image_url, pc.qa_attempts, pc.image_attempts
-         FROM topics t JOIN page_content pc ON pc.topic_id = t.id
-         WHERE t.status = ? AND t.category_slug IN (${placeholders})
+         FROM topics t
+         JOIN page_content pc ON pc.topic_id = t.id
+         JOIN categories c ON c.slug = t.category_slug
+         WHERE t.status = ? AND c.validated = 1 AND t.category_slug IN (${placeholders})
          ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
                   CASE WHEN t.source = 'scout' THEN t.id END DESC,
                   t.id ASC
@@ -289,41 +293,53 @@ async function getUsedStockUrls(env) {
   return new Set((results || []).map((r) => r.stock_photo_url));
 }
 
+const STOCK_FITNESS_QUERY_RE = /\b(pilates|yoga|mat|workout|exercise|fitness|dumbbell|dumbbells|kettlebell|resistance|band|foam roller|ankle weights|stretching|walking pad)\b/i;
+
 // Stock-only photo path for boards in STOCK_ONLY_CATEGORIES.
 // Strictly NEVER calls env.AI.run() / FLUX.2.
 async function selectStockPhotoForTopic(env, topic) {
   const usedUrls = await getUsedStockUrls(env);
 
-  let searchQuery = `${topic.title} home workout`.slice(0, 80);
+  let searchQuery = 'pilates yoga mat home workout';
   try {
     const queryResult = await askGeminiForJSON(
       env.GEMINI_API_KEY,
-      `Write 1 short stock-photo search query (3 to 6 concrete nouns, no fluff) to find a real vertical photo for a free stock library (Pexels / Unsplash / Pixabay) matching this small-space home Pilates/workout article.
+      `Write 1 short stock-photo search query (2 to 4 words) to find a vertical photo in Pexels / Unsplash / Pixabay for a small-space home Pilates or workout article.
+
+CRITICAL RULES:
+- The query MUST center on visible fitness or Pilates objects (e.g. "pilates mat dumbbells", "yoga mat resistance band", "home workout stretching mat", "foam roller yoga mat", "ankle weights workout").
+- NEVER write generic household storage words alone like "basket", "behind door", "bedroom corner", "shelf", or "storage" — stock photo libraries return furniture, clothes, or outdoor street scenes for those.
 
 Title: "${topic.title}"
 Visual spec: ${topic.visual_spec || '(none)'}
 
-Examples: "home pilates mat dumbbells corner", "woman yoga mat small bedroom", "resistance bands ankle weights home"
 Respond ONLY with JSON: {"query": "..."}`
     );
     if (typeof queryResult.query === 'string' && queryResult.query.trim().length >= 5) {
-      searchQuery = queryResult.query.trim().slice(0, 80);
+      const candidate = queryResult.query.trim().slice(0, 60);
+      searchQuery = STOCK_FITNESS_QUERY_RE.test(candidate)
+        ? candidate
+        : `${candidate} pilates workout`.slice(0, 70);
     }
   } catch {
-    // Keep deterministic keyword fallback query
+    // Keep deterministic fitness query
   }
 
   const { candidates, providers, errors } = await searchStockPhotos(env, searchQuery, {
-    perPage: 10,
+    perPage: 15,
     excludedUrls: usedUrls,
+    requireFitnessContext: true,
   });
 
-  // Fallback broader query if the first returned nothing usable
+  // Fallback broader fitness queries if the first returned nothing usable
   let pool = candidates;
-  if (!pool.length) {
-    const broader = await searchStockPhotos(env, 'home pilates mat workout apartment', {
-      perPage: 10,
+  const fallbackQueries = ['pilates yoga mat dumbbells home', 'home workout yoga mat'];
+  for (const fq of fallbackQueries) {
+    if (pool.length) break;
+    const broader = await searchStockPhotos(env, fq, {
+      perPage: 15,
       excludedUrls: usedUrls,
+      requireFitnessContext: true,
     });
     pool = broader.candidates;
     errors.push(...broader.errors);
