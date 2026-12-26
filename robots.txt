@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://apartmentpaws.vercel.app/sitemap.xml

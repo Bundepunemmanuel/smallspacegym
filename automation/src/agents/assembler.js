@@ -1,7 +1,9 @@
 // Assembler + Publisher — Agent 7 of 7 (Apartment Paws)
 // Separates clean hero photo (images/{cat}-{slug}.jpg) from the Pinterest pin
 // graphic (images/pins/{cat}-{slug}.jpg, with scrim + Montserrat ExtraBold hook).
-// Renders HTML matching the exact Apartment Paws editorial design system.
+// Renders HTML matching the Apartment Paws editorial design system (breadcrumb,
+// favicon, anti-slop prose normalization, buying checklist) and keeps hub guide
+// lists + sitemap.xml automatically updated on GitHub.
 
 import {
   STATUS,
@@ -18,7 +20,7 @@ import {
 } from '../config.js';
 import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { askGeminiForJSON } from '../lib/gemini.js';
-import { commitFileToGitHub, utf8ToBase64 } from '../lib/github.js';
+import { commitFileToGitHub, readFileFromGitHub, utf8ToBase64 } from '../lib/github.js';
 import { loadImageBase64, saveImage, uint8ArrayToBase64 } from '../lib/storage.js';
 import { enqueueForReview, recordTopicError } from '../lib/usage.js';
 import { logRun } from '../lib/log.js';
@@ -28,6 +30,39 @@ import { Resvg } from '@cf-wasm/resvg/workerd';
 const MAX_CAPTION_CHARS_PER_LINE = 22;
 const MAX_CAPTION_LINES = 2;
 const CAPTION_FONT_URL = 'https://cdn.jsdelivr.net/fontsource/fonts/montserrat@latest/latin-800-normal.ttf';
+const HUB_MARKERS = {
+  start: '<!-- WORKER_GUIDES_START -->',
+  end: '<!-- WORKER_GUIDES_END -->',
+};
+
+const STARTER_GUIDE_BY_CATEGORY = {
+  'pet-hair-sofa-protection': {
+    href: 'pet-hair-sofa-protection/washable-quilted-sofa-cover-fur.html',
+    title: 'Quilted Sofa Covers That Actually Stay Put',
+    description: 'How washable quilted sofa covers with silicone grip backing and foam tuck anchors protect rental upholstery from embedded dog and cat hair.',
+  },
+  'senior-dog-joint-comfort': {
+    href: 'senior-dog-joint-comfort/orthopedic-bed-non-slip-runner-senior-dog.html',
+    title: 'Pairing an Orthopedic Bed With Non-Slip Runners',
+    description: 'Why combining a solid foam orthopedic dog bed with gripped hallway runners protects aging dogs from slipping on slick apartment hardwood floors.',
+  },
+  'apartment-dog-enrichment': {
+    href: 'apartment-dog-enrichment/snuffle-mat-quiet-apartment-enrichment.html',
+    title: 'Using a Snuffle Mat for Quiet Apartment Afternoons',
+    description: 'How scent foraging on a washable fabric snuffle mat keeps indoor apartment dogs calm and quiet without loud toys or heavy clutter.',
+  },
+  'cat-window-corners': {
+    href: 'cat-window-corners/window-hammock-vertical-sisal-post.html',
+    title: 'One Sunny Window Perch Over a Tall Sisal Post',
+    description: 'How pairing a renter-safe suction window hammock with a full-height sisal scratching post gives indoor cats vertical space and protects rental trim.',
+  },
+  'mess-free-feeding-odor': {
+    href: 'mess-free-feeding-odor/silicone-spill-tray-pet-air-purifier.html',
+    title: 'Lipped Silicone Trays and Small-Room Odor Control',
+    description: 'Protect rental hardwood floors from water bowl drips using a raised silicone spill tray paired with a compact carbon-stage air purifier.',
+  },
+};
+
 let cachedFontBuffer = null;
 
 function sleep(ms) {
@@ -52,10 +87,12 @@ export async function runAssembler(env, { batchSize = 10 } = {}) {
     .all();
 
   const summary = [];
+  let publishedAny = false;
 
   for (const topic of pending || []) {
     try {
       const result = await assembleOne(env, topic);
+      if (result.outcome === 'published') publishedAny = true;
       summary.push({
         id: topic.id,
         title: topic.title,
@@ -71,6 +108,14 @@ export async function runAssembler(env, { batchSize = 10 } = {}) {
       await logRun(env, 'assembler', topic.id, 'error', err.message);
     }
     await sleep(2000);
+  }
+
+  if (publishedAny) {
+    try {
+      await updateSitemapOnGitHub(env, getSiteBaseUrl(env));
+    } catch (err) {
+      await logRun(env, 'assembler', null, 'warn', `sitemap update skipped: ${err.message}`);
+    }
   }
 
   summary.push({ info: `Processed ${(pending || []).length} approved item(s). Daily cap: ${DAILY_POSTING_CAP}, published earlier today: ${alreadyPublishedToday}.` });
@@ -158,10 +203,10 @@ async function assembleOne(env, topic) {
 
   const pageHtml = buildPageHtml({
     baseUrl,
-    title: normalizeHyphens(topic.title),
+    title: normalizeEditorialProse(topic.title),
     metaDescription: truncateMeta(topic.meta_description || ''),
-    bodyHtml: normalizeHyphens(topic.body_html || ''),
-    altText: normalizeHyphens(written.alt_text || topic.title),
+    bodyHtml: normalizeEditorialProse(topic.body_html || ''),
+    altText: normalizeEditorialProse(written.alt_text || topic.title),
     imageFileName: heroImageFileName,
     pageUrl,
     flagshipPath,
@@ -207,7 +252,119 @@ async function assembleOne(env, topic) {
     .bind(STATUS.PUBLISHED, topic.id)
     .run();
 
+  if (flagshipPath) {
+    try {
+      await updateCategoryHubOnGitHub(env, topic.category_slug, flagshipPath, topic.title);
+    } catch (err) {
+      await logRun(env, 'assembler', topic.id, 'warn', `hub list update skipped for ${flagshipPath}: ${err.message}`);
+    }
+  }
+
   return { outcome: 'published', url: pageUrl, caption: written.caption };
+}
+
+async function updateCategoryHubOnGitHub(env, categorySlug, flagshipPath, latestTitle) {
+  const hubFile = await readFileFromGitHub(env, flagshipPath);
+  if (!hubFile || !hubFile.text.includes(HUB_MARKERS.start) || !hubFile.text.includes(HUB_MARKERS.end)) {
+    return;
+  }
+
+  const { results: publishedRows } = await env.DB
+    .prepare(
+      `SELECT pp.file_path, t.title, pc.meta_description
+       FROM published_pages pp
+       JOIN topics t ON t.id = pp.topic_id
+       JOIN page_content pc ON pc.topic_id = t.id
+       WHERE t.category_slug = ? AND pp.file_path IS NOT NULL
+       ORDER BY pp.published_at DESC, pp.id DESC
+       LIMIT 40`
+    )
+    .bind(categorySlug)
+    .all();
+
+  const seenHrefs = new Set();
+  const entries = [];
+
+  for (const row of publishedRows || []) {
+    const href = String(row.file_path || '').replace(/^\/+/, '');
+    if (!href || seenHrefs.has(href)) continue;
+    seenHrefs.add(href);
+    entries.push({
+      href,
+      title: normalizeEditorialProse(row.title || href),
+      description: truncateMeta(row.meta_description || ''),
+    });
+  }
+
+  const starter = STARTER_GUIDE_BY_CATEGORY[categorySlug];
+  if (starter && !seenHrefs.has(starter.href)) {
+    seenHrefs.add(starter.href);
+    entries.push(starter);
+  }
+
+  const listItemsHtml = entries
+    .map(
+      (entry) =>
+        `      <li>\n        <a class="guide-list-title" href="${escapeHtml(entry.href)}">${escapeHtml(entry.title)}</a>\n        <p class="guide-list-desc">${escapeHtml(entry.description)}</p>\n      </li>`
+    )
+    .join('\n');
+
+  const startIdx = hubFile.text.indexOf(HUB_MARKERS.start) + HUB_MARKERS.start.length;
+  const endIdx = hubFile.text.indexOf(HUB_MARKERS.end);
+  if (endIdx < startIdx) return;
+
+  const updatedHtml =
+    hubFile.text.slice(0, startIdx) +
+    '\n' +
+    listItemsHtml +
+    '\n      ' +
+    hubFile.text.slice(endIdx);
+
+  if (updatedHtml === hubFile.text) return;
+
+  await commitFileToGitHub(
+    env,
+    flagshipPath,
+    utf8ToBase64(updatedHtml),
+    `Update ${categorySlug} guide index: ${latestTitle}`,
+    hubFile.sha
+  );
+}
+
+async function updateSitemapOnGitHub(env, baseUrl) {
+  const { results: publishedRows } = await env.DB
+    .prepare(`SELECT url FROM published_pages WHERE url IS NOT NULL ORDER BY published_at DESC, id DESC LIMIT 400`)
+    .all();
+
+  const staticUrls = [
+    `${baseUrl}/`,
+    `${baseUrl}/info.html`,
+    ...BRAND_BOARDS.map((b) => `${baseUrl}/${b.file}`),
+    ...Object.values(STARTER_GUIDE_BY_CATEGORY).map((s) => `${baseUrl}/${s.href}`),
+  ];
+
+  const allUrls = [];
+  const seen = new Set();
+  for (const url of [...staticUrls, ...(publishedRows || []).map((r) => r.url)]) {
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    allUrls.push(url);
+  }
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${allUrls
+    .map((u) => `  <url><loc>${escapeXml(u)}</loc></url>`)
+    .join('\n')}\n</urlset>\n`;
+
+  const existing = await readFileFromGitHub(env, 'sitemap.xml');
+  if (existing && existing.text === xml) return;
+
+  await commitFileToGitHub(
+    env,
+    'sitemap.xml',
+    utf8ToBase64(xml),
+    'Update sitemap.xml with newly published guides',
+    existing ? existing.sha : null
+  );
 }
 
 async function writeCaptionPackage(env, topic, bodyText, extraConstraint = '') {
@@ -215,7 +372,7 @@ async function writeCaptionPackage(env, topic, bodyText, extraConstraint = '') {
 
 HARD LENGTH LIMIT:
 - Maximum 2 lines (use \\n between lines)
-- Maximum 20 characters per line (spaces included!)
+- Maximum 20 characters per line (spaces included)
 - Total under 40 characters
 
 STYLE — tight, problem-first 2-line ALL-CAPS hooks built to earn clicks from frustrated pet owners:
@@ -395,14 +552,15 @@ async function renderPinImageWithCaption(heroImageBase64, lines) {
   return uint8ArrayToBase64(jpegBytes);
 }
 
-function normalizeHyphens(text) {
+function normalizeEditorialProse(text) {
   return String(text || '')
     .replace(/[\u2010\u2011\u2012\u2212]/g, '-')
-    .replace(/\u202F|\u00A0/g, ' ');
+    .replace(/\u202F|\u00A0/g, ' ')
+    .replace(/\s*[\u2014\u2013]\s*/g, ', ');
 }
 
 function truncateMeta(text, maxLen = 158) {
-  const clean = normalizeHyphens(text).replace(/\s+/g, ' ').trim();
+  const clean = normalizeEditorialProse(text).replace(/\s+/g, ' ').trim();
   if (clean.length <= maxLen) return clean;
   const sliced = clean.slice(0, maxLen);
   const lastBreak = Math.max(sliced.lastIndexOf('. '), sliced.lastIndexOf(' '));
@@ -436,6 +594,7 @@ function buildPageHtml({ baseUrl, title, metaDescription, bodyHtml, altText, ima
 <meta property="og:title" content="${escapeHtml(title)} | ${escapeHtml(SITE_NAME)}">
 <meta property="og:description" content="${escapeHtml(metaDescription || '')}">
 <meta property="og:image" content="${escapeHtml(ogImage)}">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../styles.css">
 </head>
 <body>
@@ -452,7 +611,11 @@ ${navLinks}
 
 <main class="wrap">
   <div class="article-head">
-    <p class="meta-line">${escapeHtml(categoryName)} · Practical Guide</p>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="../index.html">Home</a>
+      <span aria-hidden="true">/</span>
+      <a href="../${flagshipPath}">${escapeHtml(categoryName)}</a>
+    </nav>
     <h1>${escapeHtml(title)}</h1>
   </div>
 

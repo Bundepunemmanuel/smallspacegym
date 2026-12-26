@@ -187,7 +187,8 @@ RULES:
 2. CATEGORY FIT: Strictly match this category constraint: ${categoryConstraint}
 3. STOCK-PHOTO FRIENDLY: Every topic must pair easily with an ordinary real indoor dog or cat photograph (e.g. a dog resting on a sofa cover, senior dog on a bed/rug, corgi sniffing on a living room rug, cat lounging in a sunlit window, dog/cat eating from a bowl on the floor). Avoid hyper-obscure gadgets that don't photograph well in normal lifestyle shots.
 4. UNBRANDED: Do NOT name specific commercial brands.
-5. TIMING (Pinterest ~35-day lead): ${getSeasonalContext().promptHint}
+5. ANTI-SLOP: Never propose generic roundups or hype ("Top 5", "Best", "Ultimate", "Must-Have", "Essential", "Game-Changer", "Elevate"). Pitch one specific physical setup solving one clear daily apartment pet problem.
+6. TIMING (Pinterest ~35-day lead): ${getSeasonalContext().promptHint}
 
 Respond ONLY with JSON object: {"candidates": [{"keyword": "...", "rationale": "..."}]}`;
 
@@ -207,9 +208,10 @@ Propose up to ${maxPerCategory} new single-idea, problem-first topics. Return JS
     'Topic Scout'
   );
 
+  const SLOP_KEYWORD_RE = /\b(top\s*\d+|ultimate|must[- ]have|game[- ]changer|elevate|transform|secret|miracle|best\s+of)\b/i;
   const list = Array.isArray(parsed.candidates) ? parsed.candidates : [];
   return list
-    .filter((c) => c && typeof c.keyword === 'string' && c.keyword.trim().length >= 8 && c.keyword.trim().length <= 100)
+    .filter((c) => c && typeof c.keyword === 'string' && c.keyword.trim().length >= 8 && c.keyword.trim().length <= 100 && !SLOP_KEYWORD_RE.test(c.keyword))
     .map((c) => ({
       keyword: c.keyword.trim(),
       rationale: typeof c.rationale === 'string' ? c.rationale.trim() : '',
