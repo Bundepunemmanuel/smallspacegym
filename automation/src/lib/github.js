@@ -12,7 +12,7 @@ export async function commitFileToGitHub(env, path, contentBase64, commitMessage
   const url = `${GITHUB_API}/repos/${owner}/${repo}/contents/${path}`;
   const headers = {
     Authorization: `Bearer ${env.GITHUB_PAT}`,
-    'User-Agent': 'smallspacegym-automation-worker',
+    'User-Agent': 'apartment-paws-automation-worker',
     Accept: 'application/vnd.github+json',
   };
 

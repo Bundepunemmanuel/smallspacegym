@@ -1,28 +1,31 @@
 // Free stock photo search + download across:
 //   - Keyed APIs (tried first when configured): Pexels, Unsplash, Pixabay
-//   - No-API-key fallbacks (used when keys aren't set or return <3 candidates):
+//   - No-API-key fallbacks (used when keys aren't set or return <3 viable candidates):
 //     Openverse (commercial CC photos) and Wikimedia Commons (CC/public domain)
-// Used by stock-only boards (e.g. pilates-workout-corners) so ZERO AI images
-// are generated and ZERO Cloudflare Workers AI Neurons are consumed.
+// Strictly enforces species matching (dog / cat / pet), minimum resolution,
+// photography-only filtering, and off-topic exclusion so bad stock photos are
+// rejected BEFORE download or Image QA.
 
 import { PIN_WIDTH, PIN_HEIGHT } from '../config.js';
 import { PhotonImage, resize, crop, SamplingFilter } from '@cf-wasm/photon/workerd';
 
 const MAX_STOCK_IMAGE_BYTES = 6 * 1024 * 1024;
+const MIN_STOCK_WIDTH = 500;
+const MIN_STOCK_HEIGHT = 550;
 const JPEG_QUALITY = 84;
 const MIN_KEYED_RESULTS_BEFORE_NOKEY = 3;
-const BOT_USER_AGENT = 'smallspacegym-automation-worker/1.0 (https://smallspacegym.vercel.app)';
+const BOT_USER_AGENT = 'apartment-paws-automation-worker/1.0 (https://apartmentpaws.vercel.app)';
 
-const FITNESS_INCLUDE_RE = /\b(pilates|yoga|mat|fitness|workout|exercise|gym|dumbbell|dumbbells|weight|weights|resistance|band|bands|stretch|stretching|kettlebell|treadmill|walking pad|roller|ankle|toning|sport|sports|training|cardio|core|wellness|activewear)\b/i;
-const SPECIFIC_GEAR_RE = /\b(pilates|yoga|dumbbell|dumbbells|kettlebell|resistance band|foam roller|yoga mat|walking pad)\b/i;
-const OFFTOPIC_EXCLUDE_RE = /\b(street|sidewalk|asphalt|highway|car|cars|traffic|boot|boots|heel|heels|suit|office|wedding|bride|flower|bouquet|restaurant|kitchen|cooking|food|coffee|laptop|desk|cat|dog|beach|ocean|mountain|building|skyscraper|architecture|combat|monochrome portrait)\b/i;
+const DOG_TERMS_RE = /\b(dog|dogs|puppy|puppies|canine|hound|retriever|golden|labrador|corgi|terrier|bulldog|poodle|beagle|dachshund|spaniel|pug|husky|shepherd|chihuahua|maltese|shiba|mutt|doggie|doggy)\b/i;
+const CAT_TERMS_RE = /\b(cat|cats|kitten|kittens|feline|tabby|calico|siamese|ragdoll|persian|kitty|maine coon|tuxedo cat|housecat)\b/i;
+const PET_GENERAL_RE = /\b(pet|pets|paw|paws|collar|leash|bowl|sofa|couch|bed|blanket|rug|window|home|indoor|living room|sleeping|nap|cozy)\b/i;
+const OFFTOPIC_EXCLUDE_RE = /\b(wildlife|safari|lion|tiger|leopard|cheetah|bear|wolf|fox|deer|moose|horse|pony|cow|cattle|sheep|goat|pig|chicken|rooster|duck|goose|bird|parrot|owl|eagle|fish|goldfish|aquarium|reptile|snake|lizard|turtle|frog|insect|spider|butterfly|bee|street art|graffiti|car|cars|traffic|highway|motorcycle|truck|wedding|bride|beer|wine|cocktail|burger|pizza|cake|cartoon|illustration|vector|drawing|clipart|painting|sketch|3d|cgi|render|logo|banner|meme|icon|template|stamp|poster|book cover|magazine|costume|funeral|cemetery|weapon|gun|blood|injury|surgery|veterinary clinic surgery)\b/i;
 
 export function getConfiguredStockProviders(env) {
   const providers = [];
   if (env.PEXELS_API_KEY) providers.push('pexels');
   if (env.UNSPLASH_ACCESS_KEY) providers.push('unsplash');
   if (env.PIXABAY_API_KEY) providers.push('pixabay');
-  // Always available without API keys
   providers.push('openverse', 'wikimedia');
   return providers;
 }
@@ -31,23 +34,45 @@ function getMetaText(item) {
   return String(item.metaText || '').replace(/\s+/g, ' ').trim();
 }
 
+function matchesSpecies(meta, species) {
+  if (!meta) return false;
+  const hasDog = DOG_TERMS_RE.test(meta);
+  const hasCat = CAT_TERMS_RE.test(meta);
+  if (species === 'cat') return hasCat && !hasDog;
+  if (species === 'dog') return hasDog && !hasCat;
+  return hasDog || hasCat;
+}
+
 function isOfftopicCandidate(item) {
   const meta = getMetaText(item);
   if (!meta) return false;
-  return OFFTOPIC_EXCLUDE_RE.test(meta) && !SPECIFIC_GEAR_RE.test(meta);
+  return OFFTOPIC_EXCLUDE_RE.test(meta);
 }
 
-function countFitnessMatches(meta) {
-  if (!meta) return 0;
-  const globalRe = new RegExp(FITNESS_INCLUDE_RE.source, 'gi');
-  const matches = meta.match(globalRe);
-  return matches ? new Set(matches.map((m) => m.toLowerCase())).size : 0;
+function scoreCandidate(meta, species) {
+  let score = 0;
+  if (!meta) return score;
+  if (matchesSpecies(meta, species)) score += 4;
+  else if (DOG_TERMS_RE.test(meta) || CAT_TERMS_RE.test(meta)) score += 1;
+
+  const homeMatches = meta.match(/\b(indoor|indoors|home|house|apartment|room|living room|sofa|couch|bed|blanket|rug|carpet|floor|window|windowsill|cushion|pillow|bowl|sleep|sleeping|nap|resting|cozy|warm|morning|sunlight|sun)\b/gi);
+  if (homeMatches) {
+    score += Math.min(5, new Set(homeMatches.map((m) => m.toLowerCase())).size);
+  }
+  return score;
+}
+
+function hasAcceptableDimensions(item) {
+  if (!item.width || !item.height) return true;
+  if (item.width < MIN_STOCK_WIDTH || item.height < MIN_STOCK_HEIGHT) return false;
+  // Reject extreme panoramic banners that crop badly into 2:3 vertical pins
+  return item.width / item.height <= 1.35;
 }
 
 export async function searchStockPhotos(
   env,
   query,
-  { perPage = 15, excludedUrls = new Set(), requireFitnessContext = false } = {}
+  { perPage = 20, excludedUrls = new Set(), species = 'pet' } = {}
 ) {
   const keyedProviders = [];
   if (env.PEXELS_API_KEY) keyedProviders.push('pexels');
@@ -62,11 +87,12 @@ export async function searchStockPhotos(
     for (const item of batch) {
       if (!item.downloadUrl || !item.downloadUrl.startsWith('https://')) continue;
       if (excludedUrls.has(item.downloadUrl) || (item.pageUrl && excludedUrls.has(item.pageUrl))) continue;
+      if (!hasAcceptableDimensions(item)) continue;
       all.push(item);
     }
   };
 
-  // 1. Try keyed providers first (higher quality & rate limits)
+  // 1. Keyed providers first (Pixabay uses category=animals + photo-only filter)
   for (const provider of keyedProviders) {
     providersUsed.push(provider);
     try {
@@ -80,10 +106,26 @@ export async function searchStockPhotos(
     }
   }
 
-  // 2. Fall back to no-API-key providers when keyed providers are absent or sparse
-  const viableKeyedCount = all.filter((item) => !isOfftopicCandidate(item)).length;
-  if (viableKeyedCount < MIN_KEYED_RESULTS_BEFORE_NOKEY) {
-    const shortQuery = shortenQueryForNoKey(query);
+  // Filter strictly for species + indoor photo quality
+  const filterPool = (items, strictSpecies) => {
+    const seen = new Set();
+    return items.filter((item) => {
+      const key = item.pageUrl || item.downloadUrl;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      if (isOfftopicCandidate(item)) return false;
+      const meta = getMetaText(item);
+      if (!meta) return !strictSpecies;
+      if (strictSpecies) return matchesSpecies(meta, species);
+      return DOG_TERMS_RE.test(meta) || CAT_TERMS_RE.test(meta) || PET_GENERAL_RE.test(meta);
+    });
+  };
+
+  let viable = filterPool(all, true);
+
+  // 2. Fall back to no-API-key providers when keyed results are absent or sparse
+  if (viable.length < MIN_KEYED_RESULTS_BEFORE_NOKEY) {
+    const shortQuery = shortenQueryForNoKey(query, species);
 
     providersUsed.push('openverse');
     try {
@@ -98,32 +140,17 @@ export async function searchStockPhotos(
     } catch (err) {
       errors.push(`wikimedia: ${err.message}`);
     }
+
+    viable = filterPool(all, true);
+    if (!viable.length) {
+      viable = filterPool(all, false);
+    }
   }
 
-  // Deduplicate within this search batch
-  const seen = new Set();
-  const deduped = all.filter((item) => {
-    const key = item.pageUrl || item.downloadUrl;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  // Filter out clear off-topic scenes; when requireFitnessContext is true,
-  // also require at least one fitness keyword whenever the provider supplies tags/alt text.
-  const filtered = deduped.filter((item) => {
-    if (isOfftopicCandidate(item)) return false;
-    if (!requireFitnessContext) return true;
-    const meta = getMetaText(item);
-    if (!meta) return true;
-    return FITNESS_INCLUDE_RE.test(meta);
-  });
-
-  // Prefer keyed modern stock with strong fitness tag match first, then vertical/portrait photos closest to 2:3
   const providerRank = { pexels: 0, unsplash: 0, pixabay: 0, openverse: 1, wikimedia: 2 };
-  filtered.sort((a, b) => {
-    const fitnessDiff = countFitnessMatches(getMetaText(b)) - countFitnessMatches(getMetaText(a));
-    if (fitnessDiff !== 0) return fitnessDiff;
+  viable.sort((a, b) => {
+    const scoreDiff = scoreCandidate(getMetaText(b), species) - scoreCandidate(getMetaText(a), species);
+    if (scoreDiff !== 0) return scoreDiff;
     const rankDiff = (providerRank[a.provider] ?? 3) - (providerRank[b.provider] ?? 3);
     if (rankDiff !== 0) return rankDiff;
     const ratioScore = (item) => {
@@ -133,18 +160,21 @@ export async function searchStockPhotos(
     return ratioScore(a) - ratioScore(b);
   });
 
-  return { candidates: filtered, providers: providersUsed, errors };
+  return { candidates: viable, providers: providersUsed, errors };
 }
 
-// Openverse & Wikimedia return 0 results on long 6-word prompts; keep the 3 most concrete words.
-function shortenQueryForNoKey(query) {
-  const stop = new Set(['the', 'and', 'for', 'with', 'that', 'from', 'your', 'one', 'small', 'compact', 'minimalist', 'apartment', 'corner', 'setup', 'stored']);
+function shortenQueryForNoKey(query, species) {
+  const stop = new Set(['the', 'and', 'for', 'with', 'that', 'from', 'your', 'one', 'small', 'apartment', 'home', 'indoor', 'quiet', 'mess', 'free', 'odor', 'protection']);
   const words = String(query || '')
     .toLowerCase()
     .replace(/[^a-z0-9\s]+/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 2 && !stop.has(w));
-  return (words.length >= 2 ? words.slice(0, 3) : String(query || '').split(/\s+/).slice(0, 3)).join(' ');
+  const picked = words.length >= 2 ? words.slice(0, 3) : [species === 'cat' ? 'cat' : 'dog', 'indoor'];
+  if (!picked.some((w) => w === 'dog' || w === 'cat' || w === 'pet' || w === 'puppy' || w === 'kitten')) {
+    picked.unshift(species === 'cat' ? 'cat' : 'dog');
+  }
+  return picked.slice(0, 3).join(' ');
 }
 
 async function searchPexels(apiKey, query, perPage) {
@@ -191,7 +221,10 @@ async function searchUnsplash(accessKey, query, perPage) {
 }
 
 async function searchPixabay(apiKey, query, perPage) {
-  const url = `https://pixabay.com/api/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&image_type=photo&orientation=vertical&per_page=${perPage}&safesearch=true`;
+  const url =
+    `https://pixabay.com/api/?key=${encodeURIComponent(apiKey)}` +
+    `&q=${encodeURIComponent(query)}` +
+    `&category=animals&image_type=photo&orientation=vertical&per_page=${perPage}&safesearch=true&min_width=${MIN_STOCK_WIDTH}&min_height=${MIN_STOCK_HEIGHT}`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
@@ -255,7 +288,6 @@ async function searchWikimediaCommons(query, perPage) {
     if (!mime.startsWith('image/jpeg') && !mime.startsWith('image/png') && !mime.startsWith('image/webp')) continue;
     const width = Number(info.width) || 0;
     const height = Number(info.height) || 0;
-    // Skip tiny icons or wide landscape banners that crop poorly to 2:3
     if (width < 600 || height < 700 || height < width * 0.9) continue;
 
     const rawArtist = info.extmetadata?.Artist?.value || '';

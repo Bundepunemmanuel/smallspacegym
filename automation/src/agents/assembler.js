@@ -1,18 +1,12 @@
-// Assembler + Publisher — Agent 7 of 7
-// Upgrades:
-//  - Separates clean hero image (images/{cat}-{slug}.jpg, no text) from the
-//    Pinterest pin graphic (images/pins/{cat}-{slug}.jpg, with scrim + caption)
-//  - Strict caption wrapping (max 2 lines, max 22 chars/line) + conservative
-//    0.78 char width ratio so captions NEVER clip off the right edge
-//  - Renders bold ALL-CAPS white Montserrat ExtraBold captions dead-centered
-//    over a smooth dark bottom scrim via @cf-wasm/resvg/workerd (no black
-//    border boxes; honors env.PIN_CAPTION_OVERLAY === 'false' for clean pins)
-//  - Fails CLOSED in verifyCaptionPromise when GEMINI_API_KEY is missing
-//  - Stores final pin image so /pin-image/:id shows the exact published graphic
-//  - Atomic status update: marks PUBLISHED only after all GitHub commits succeed
+// Assembler + Publisher — Agent 7 of 7 (Apartment Paws)
+// Separates clean hero photo (images/{cat}-{slug}.jpg) from the Pinterest pin
+// graphic (images/pins/{cat}-{slug}.jpg, with scrim + Montserrat ExtraBold hook).
+// Renders HTML matching the exact Apartment Paws editorial design system.
 
 import {
   STATUS,
+  SITE_NAME,
+  BRAND_BOARDS,
   DAILY_POSTING_CAP,
   PIN_WIDTH,
   PIN_HEIGHT,
@@ -20,7 +14,7 @@ import {
   buildUrl,
   deriveHeroImageFileName,
   derivePinImageFileName,
-  SITE_BASE_URL,
+  getSiteBaseUrl,
 } from '../config.js';
 import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { askGeminiForJSON } from '../lib/gemini.js';
@@ -45,7 +39,7 @@ export async function runAssembler(env, { batchSize = 10 } = {}) {
   const remainingToday = DAILY_POSTING_CAP - alreadyPublishedToday;
 
   if (remainingToday <= 0) {
-    return [{ info: `Daily posting cap (${DAILY_POSTING_CAP}) already reached — ${alreadyPublishedToday} published today. Nothing published this run.` }];
+    return [{ info: `Daily posting cap (${DAILY_POSTING_CAP}) already reached — ${alreadyPublishedToday} published today.` }];
   }
 
   const { results: pending } = await env.DB
@@ -59,7 +53,7 @@ export async function runAssembler(env, { batchSize = 10 } = {}) {
 
   const summary = [];
 
-  for (const topic of pending) {
+  for (const topic of pending || []) {
     try {
       const result = await assembleOne(env, topic);
       summary.push({
@@ -79,7 +73,7 @@ export async function runAssembler(env, { batchSize = 10 } = {}) {
     await sleep(2000);
   }
 
-  summary.push({ info: `Published ${pending.length} this run. Daily cap: ${DAILY_POSTING_CAP}, already published today before this run: ${alreadyPublishedToday}.` });
+  summary.push({ info: `Processed ${(pending || []).length} approved item(s). Daily cap: ${DAILY_POSTING_CAP}, published earlier today: ${alreadyPublishedToday}.` });
   return summary;
 }
 
@@ -91,6 +85,7 @@ async function countPublishedToday(env) {
 }
 
 async function assembleOne(env, topic) {
+  const baseUrl = getSiteBaseUrl(env);
   const heroImageBase64 = await loadImageBase64(env, topic.id, 'hero');
   if (!heroImageBase64) {
     throw new Error('No stored hero image found for publishing');
@@ -107,18 +102,20 @@ async function assembleOne(env, topic) {
 
   const bodyText = (topic.body_html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 
-  // Step 1 — Groq writes caption + pin description + alt text (validated for length)
   let written = await writeCaptionPackage(env, topic, bodyText);
   let captionLines = wrapCaptionLines(written.caption, MAX_CAPTION_CHARS_PER_LINE, MAX_CAPTION_LINES);
 
-  // Retry once if caption was too long to fit cleanly in 2 lines x 22 chars
   if (captionLines.overflowed) {
-    written = await writeCaptionPackage(env, topic, bodyText, 'Previous caption was too long. Strictly keep EACH line under 20 characters and max 2 lines.');
+    written = await writeCaptionPackage(
+      env,
+      topic,
+      bodyText,
+      'Previous caption was too long. Strictly keep EACH line under 20 characters and max 2 lines.'
+    );
     captionLines = wrapCaptionLines(written.caption, MAX_CAPTION_CHARS_PER_LINE, MAX_CAPTION_LINES);
   }
   const safeCaption = captionLines.lines.join('\n');
 
-  // Step 2 — Fail-closed promise verification against actual page content
   let verification = await verifyCaptionPromise(env, safeCaption, topic.title, bodyText);
   if (!verification.match && !verification.missingKey) {
     written = await writeCaptionPackage(env, topic, bodyText);
@@ -146,23 +143,21 @@ async function assembleOne(env, topic) {
     return { outcome: verification.missingKey ? 'caption_check_missing_key_flagged' : 'caption_mismatch_flagged' };
   }
 
-  // Step 3 — Build separate Pinterest pin graphic (clean hero image stays untouched)
   const overlayEnabled = String(env.PIN_CAPTION_OVERLAY || 'true').toLowerCase() !== 'false';
   const pinImageBase64 = overlayEnabled
     ? await renderPinImageWithCaption(heroImageBase64, captionLines.lines)
     : heroImageBase64;
 
-  // Save pin preview image for dashboard inspection
   await saveImage(env, topic.id, 'pin', pinImageBase64);
 
-  // Step 4 — Build page HTML referencing the CLEAN hero image
   const filePath = buildFilePath(topic.category_slug, topic.title);
-  const pageUrl = buildUrl(SITE_BASE_URL, topic.category_slug, topic.title);
+  const pageUrl = buildUrl(baseUrl, topic.category_slug, topic.title);
   const heroImageFileName = deriveHeroImageFileName(filePath);
   const pinImageFileName = derivePinImageFileName(filePath);
   const flagshipPath = (category.flagship_url || '').replace(/^\//, '');
 
   const pageHtml = buildPageHtml({
+    baseUrl,
     title: normalizeHyphens(topic.title),
     metaDescription: truncateMeta(topic.meta_description || ''),
     bodyHtml: normalizeHyphens(topic.body_html || ''),
@@ -175,8 +170,6 @@ async function assembleOne(env, topic) {
     stockCredit: topic.stock_credit || null,
   });
 
-  // Step 5 — Commit clean hero image, separate pin image, and page HTML
-  // Only mark PUBLISHED after ALL three commits succeed.
   await commitFileToGitHub(
     env,
     `images/${heroImageFileName}`,
@@ -193,10 +186,9 @@ async function assembleOne(env, topic) {
     env,
     filePath,
     utf8ToBase64(pageHtml),
-    `Add satellite page: ${topic.title}`
+    `Add Apartment Paws guide: ${topic.title}`
   );
 
-  // Step 6 — Record as published
   await env.DB
     .prepare(
       `UPDATE page_content SET pin_title = ?, pin_description = ?, alt_text = ?, file_path = ?, url = ?, updated_at = datetime('now') WHERE topic_id = ?`
@@ -219,33 +211,33 @@ async function assembleOne(env, topic) {
 }
 
 async function writeCaptionPackage(env, topic, bodyText, extraConstraint = '') {
-  const systemPrompt = `You write Pinterest pin captions for a renter-safe, no-permanent-fixture small-space home gym site. The caption is rendered as bold ALL-CAPS white text at the bottom of the pin image.
+  const systemPrompt = `You write high-CTR Pinterest pin captions for Apartment Paws, a practical guide site solving everyday dog and cat problems in small apartments. The caption is rendered as bold ALL-CAPS white text at the bottom of the pin photo.
 
 HARD LENGTH LIMIT:
 - Maximum 2 lines (use \\n between lines)
 - Maximum 20 characters per line (spaces included!)
 - Total under 40 characters
 
-STYLE — tight, punchy 2-line ALL-CAPS contrast hooks (often ending each line with a period):
+STYLE — tight, problem-first 2-line ALL-CAPS hooks built to earn clicks from frustrated pet owners:
 Examples:
-- "FULL BODYWEIGHT.\\nNOT YOUR DEPOSIT."
-- "NO SCREWS.\\nZERO HOLES."
-- "NO GYM.\\nNO EXCUSE LEFT."
-- "FOLDS FLAT.\\nOUT OF SIGHT."
-- "QUIT THE GEAR,\\nNOT THE HABIT"
+- "FUR ON THE SOFA?\nWASHABLE FIX."
+- "OLD DOG SLIPS?\nADD TRACTION."
+- "BORED AT HOME?\nSNIFF FIRST."
+- "CLAWS ON TRIM?\nGO VERTICAL."
+- "WATER ON WOOD?\nCONTAIN IT."
 
-HONESTY: every claim must be backed by the actual page content — no bait-and-switch.
+HONESTY: every claim must match the page content — no fake cures, no clickbait lies.
 
-Also write a one-sentence pin description, and literal accessibility alt_text describing what is visibly in the photo (NOT the caption).${extraConstraint ? `\n\n${extraConstraint}` : ''}
+Also write a one-sentence pin description tailored for Pinterest search, and literal accessibility alt_text describing the photo.${extraConstraint ? `\n\n${extraConstraint}` : ''}
 
 Respond ONLY with JSON: {"caption": "LINE ONE\\nLINE TWO", "pin_description": "...", "alt_text": "..."}`;
 
   const userPrompt = `Page title: "${topic.title}"
-Category: ${topic.category_slug}
+Board: ${topic.category_slug}
 Page content: ${bodyText}`;
 
   const result = requirePlainObject(
-    await askGroqForJSON(env.GROQ_API_KEY, { systemPrompt, userPrompt, temperature: 0.7, maxTokens: 700 }),
+    await askGroqForJSON(env.GROQ_API_KEY, { systemPrompt, userPrompt, temperature: 0.65, maxTokens: 700 }),
     'Caption package'
   );
 
@@ -256,7 +248,6 @@ Page content: ${bodyText}`;
   };
 }
 
-// Fail CLOSED when GEMINI_API_KEY is missing so unverified captions never ship live.
 async function verifyCaptionPromise(env, caption, title, bodyText) {
   if (!env.GEMINI_API_KEY) {
     return {
@@ -266,14 +257,13 @@ async function verifyCaptionPromise(env, caption, title, bodyText) {
     };
   }
 
-  const prompt = `Verify a Pinterest pin caption against the actual page it leads to for a renter-safe small-space home gym site.
+  const prompt = `Verify a Pinterest pin caption against the article it links to on Apartment Paws.
 
 Caption: "${caption.replace(/\n/g, ' / ')}"
 Page title: "${title}"
 Page content: "${bodyText}"
 
-Does the page genuinely answer or support everything the caption claims or implies? Reject any bait-and-switch, mismatched counts, or misleading claims (e.g. "NO SCREWS" when the page is about screwed brackets). Honest curiosity hooks are fine.
-
+Does the page honestly support what the caption promises? Reject any misleading claims, medical cure promises, or bait-and-switch.
 Respond ONLY with JSON: {"match": true|false, "reason": "one sentence"}`;
 
   const result = requirePlainObject(
@@ -287,7 +277,6 @@ Respond ONLY with JSON: {"match": true|false, "reason": "one sentence"}`;
   };
 }
 
-// Deterministic word wrapper — guarantees max 2 lines x maxChars without mid-word clipping.
 export function wrapCaptionLines(rawText, maxChars = MAX_CAPTION_CHARS_PER_LINE, maxLines = MAX_CAPTION_LINES) {
   const words = String(rawText || '')
     .replace(/\n+/g, ' ')
@@ -351,8 +340,6 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
-// Composites the clean hero JPEG with a smooth bottom dark scrim and bold,
-// dead-centered Montserrat ExtraBold ALL-CAPS white caption (no black boxes).
 async function renderPinImageWithCaption(heroImageBase64, lines) {
   const cleanLines = lines.map((l) => String(l || '').trim()).filter(Boolean).slice(0, MAX_CAPTION_LINES);
   if (!cleanLines.length) return heroImageBase64;
@@ -365,7 +352,7 @@ async function renderPinImageWithCaption(heroImageBase64, lines) {
   const bottomPad = 68;
   const firstY = PIN_HEIGHT - bottomPad - (cleanLines.length - 1) * lineHeight;
   const centerX = Math.round(PIN_WIDTH / 2);
-  const scrimTop = Math.round(PIN_HEIGHT * 0.66);
+  const scrimTop = Math.round(PIN_HEIGHT * 0.64);
   const scrimHeight = PIN_HEIGHT - scrimTop;
 
   const textElements = cleanLines
@@ -379,8 +366,8 @@ async function renderPinImageWithCaption(heroImageBase64, lines) {
   <defs>
     <linearGradient id="scrim" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
-      <stop offset="50%" stop-color="#000000" stop-opacity="0.38"/>
-      <stop offset="100%" stop-color="#000000" stop-opacity="0.82"/>
+      <stop offset="48%" stop-color="#000000" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.86"/>
     </linearGradient>
     <filter id="shadow" x="-10%" y="-20%" width="120%" height="150%">
       <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#000000" flood-opacity="0.5"/>
@@ -423,22 +410,15 @@ function truncateMeta(text, maxLen = 158) {
   return trimmed.endsWith('.') ? trimmed : `${trimmed}.`;
 }
 
-const RELATED_BOARDS = [
-  { slug: 'closet-gym', label: 'Closet Corner Gym', file: 'closet-gym.html' },
-  { slug: 'under-bed-storage', label: 'Under-Bed Storage', file: 'under-bed-storage.html' },
-  { slug: 'foldable-equipment', label: 'Foldable Equipment', file: 'foldable-equipment.html' },
-  { slug: 'no-drill-mounts', label: 'No-Drill Wall Mounts', file: 'no-drill-mounts.html' },
-  { slug: 'doorframe-bars', label: 'Door-Frame Bars', file: 'doorframe-bars.html' },
-  { slug: 'balcony-gym', label: 'Balcony Gym', file: 'balcony-gym.html' },
-  { slug: 'pilates-workout-corners', label: 'Pilates & Workout Corners', file: 'pilates-workout-corners.html' },
-];
-
-function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileName, pageUrl, flagshipPath, categorySlug, categoryName, stockCredit }) {
+function buildPageHtml({ baseUrl, title, metaDescription, bodyHtml, altText, imageFileName, pageUrl, flagshipPath, categorySlug, categoryName, stockCredit }) {
   const creditHtml = stockCredit
-    ? `\n  <p class="disclosure-note" style="text-align:center">Photo: ${escapeHtml(stockCredit)}</p>`
+    ? `\n    <figcaption class="fig-caption" style="text-align:center">Photo: ${escapeHtml(stockCredit)}</figcaption>`
     : '';
-  const ogImage = `${SITE_BASE_URL}/images/${imageFileName}`;
-  const extraLinks = RELATED_BOARDS
+  const ogImage = `${baseUrl}/images/${imageFileName}`;
+  const navLinks = BRAND_BOARDS
+    .map((b) => `      <a href="../${b.file}"${b.slug === categorySlug ? ' aria-current="page"' : ''}>${escapeHtml(b.nav)}</a>`)
+    .join('\n');
+  const extraLinks = BRAND_BOARDS
     .filter((b) => b.slug !== categorySlug)
     .slice(0, 3)
     .map((b) => `      <li><a href="../${b.file}">${escapeHtml(b.label)}</a></li>`)
@@ -449,11 +429,11 @@ function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileNam
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(title)} | Small Space Gym</title>
+<title>${escapeHtml(title)} | ${escapeHtml(SITE_NAME)}</title>
 <meta name="description" content="${escapeHtml(metaDescription || '')}">
 <link rel="canonical" href="${escapeHtml(pageUrl)}">
 <meta property="og:type" content="article">
-<meta property="og:title" content="${escapeHtml(title)} | Small Space Gym">
+<meta property="og:title" content="${escapeHtml(title)} | ${escapeHtml(SITE_NAME)}">
 <meta property="og:description" content="${escapeHtml(metaDescription || '')}">
 <meta property="og:image" content="${escapeHtml(ogImage)}">
 <link rel="stylesheet" href="../styles.css">
@@ -461,30 +441,48 @@ function buildPageHtml({ title, metaDescription, bodyHtml, altText, imageFileNam
 <body>
 
 <header class="site">
-  <div class="wide">
-    <a href="../index.html" class="brand">Small Space Gym</a>
-    <nav class="site"><a href="../index.html">Home</a><a href="../info.html#about">About</a><a href="../info.html#privacy">Privacy</a><a href="../info.html#contact">Contact</a></nav>
+  <div class="header-inner">
+    <a href="../index.html" class="brand">${escapeHtml(SITE_NAME)}</a>
+    <nav class="site" aria-label="Primary">
+${navLinks}
+    </nav>
+    <a href="../info.html#about" class="header-cta">About</a>
   </div>
 </header>
 
-<div class="wrap">
-  <h1 style="margin-top:34px">${escapeHtml(title)}</h1>
-  <img src="../images/${imageFileName}" alt="${escapeHtml(altText || title)}" class="hero-img">${creditHtml}
+<main class="wrap">
+  <div class="article-head">
+    <p class="meta-line">${escapeHtml(categoryName)} · Practical Guide</p>
+    <h1>${escapeHtml(title)}</h1>
+  </div>
 
-  ${bodyHtml}
+  <figure class="article-figure">
+    <img src="../images/${imageFileName}" alt="${escapeHtml(altText || title)}" class="hero-img" referrerpolicy="no-referrer">${creditHtml}
+  </figure>
+
+  <article class="article-body">
+    ${bodyHtml}
+  </article>
 
   <div class="related-links">
-    <h2>More renter-safe setups</h2>
+    <h2>More apartment pet fixes</h2>
     <ul>
       <li><a href="../${flagshipPath}">&larr; Back to ${escapeHtml(categoryName)}</a></li>
 ${extraLinks}
     </ul>
   </div>
-</div>
+</main>
 
 <footer class="site">
-  <div class="wrap">
-    <p>© 2026 Small Space Gym · <a href="../index.html">Home</a> · <a href="../info.html#about">About</a> · <a href="../info.html#disclosure">Disclosure</a> · <a href="../info.html#privacy">Privacy</a> · <a href="../info.html#contact">Contact</a></p>
+  <div class="footer-inner">
+    <span>© 2026 ${escapeHtml(SITE_NAME)}</span>
+    <nav aria-label="Footer">
+      <a href="../index.html">Home</a> ·
+      <a href="../info.html#about">About</a> ·
+      <a href="../info.html#disclosure">Disclosure</a> ·
+      <a href="../info.html#privacy">Privacy</a> ·
+      <a href="../info.html#contact">Contact</a>
+    </nav>
   </div>
 </footer>
 

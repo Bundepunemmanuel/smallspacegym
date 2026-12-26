@@ -13,6 +13,10 @@ app.use('/automation', (_req, res) => {
   res.status(404).send('Not found');
 });
 
+app.use('/src', (_req, res) => {
+  res.status(404).send('Not found');
+});
+
 app.use(['/server.js', '/package.json', '/package-lock.json', '/metadata.json'], (_req, res) => {
   res.status(404).send('Not found');
 });
@@ -29,5 +33,5 @@ app.get('/', (_req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Small Space Gym server running on http://0.0.0.0:${PORT}`);
+  console.log(`Apartment Paws server running on http://0.0.0.0:${PORT}`);
 });

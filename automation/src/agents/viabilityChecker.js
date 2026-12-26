@@ -1,12 +1,8 @@
-// Viability Checker — Agent 2 of 7
-// Upgrades:
-//  - Persists grounding_json (reality + saturation evidence & image URLs) into D1
-//    so Writer and Image Generator reuse real evidence instead of discarding it
-//  - Fails closed to STATUS.NEEDS_MANUAL_CHECK (never silently defaults to VIABLE)
-//  - Fails closed if reality web search returns zero results
-//  - Tracks errors via recordTopicError so repeated failures surface in Review Queue
+// Viability Checker — Agent 2 of 7 (Apartment Paws)
+// Balanced round-robin across validated pet boards so all 5 boards publish evenly.
+// Persists grounding_json into D1 and fails closed to NEEDS_MANUAL_CHECK.
 
-import { STATUS, STOCK_ONLY_CATEGORIES, CATEGORY_CONSTRAINTS } from '../config.js';
+import { STATUS, CATEGORY_CONSTRAINTS } from '../config.js';
 import { webSearch, domainOf } from '../lib/search.js';
 import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { logRun } from '../lib/log.js';
@@ -17,43 +13,27 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function runViabilityChecker(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {}) {
-  const stockList = Array.from(STOCK_ONLY_CATEGORIES);
-  const placeholders = stockList.map(() => '?').join(',');
-
-  const { results: aiPending } = await env.DB
+export async function runViabilityChecker(env, { maxPerRun = 2 } = {}) {
+  // Prioritize boards with fewer viable/published items so all 5 stay balanced
+  const { results: pending } = await env.DB
     .prepare(
       `SELECT t.id, t.category_slug, t.keyword
        FROM topics t
        JOIN categories c ON c.slug = t.category_slug
-       WHERE t.status = ? AND c.validated = 1 AND t.category_slug NOT IN (${placeholders})
-       ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
-                CASE WHEN t.source = 'scout' THEN t.id END DESC,
-                t.id ASC
+       WHERE t.status = ? AND c.validated = 1
+       ORDER BY (
+         SELECT COUNT(*) FROM published_pages pp WHERE pp.board_slug = c.board_slug
+       ) ASC,
+       CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
+       t.id ASC
        LIMIT ?`
     )
-    .bind(STATUS.PROPOSED, ...stockList, maxAiPerRun)
+    .bind(STATUS.PROPOSED, maxPerRun)
     .all();
-
-  const { results: stockPending } = await env.DB
-    .prepare(
-      `SELECT t.id, t.category_slug, t.keyword
-       FROM topics t
-       JOIN categories c ON c.slug = t.category_slug
-       WHERE t.status = ? AND c.validated = 1 AND t.category_slug IN (${placeholders})
-       ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
-                CASE WHEN t.source = 'scout' THEN t.id END DESC,
-                t.id ASC
-       LIMIT ?`
-    )
-    .bind(STATUS.PROPOSED, ...stockList, maxStockPerRun)
-    .all();
-
-  const pending = [...(aiPending || []), ...(stockPending || [])];
 
   const summary = [];
 
-  for (const topic of pending) {
+  for (const topic of pending || []) {
     try {
       const result = await checkOne(env, topic);
       summary.push({
@@ -83,17 +63,15 @@ function toEvidence(results, limit = 4) {
     title: r.title || r.url,
     url: r.url,
     snippet: (r.highlight || '').slice(0, 220),
-    image: r.image || null,
   }));
 }
 
 async function checkOne(env, topic) {
-  // Step 1 — extract demand concept + plain product search query
   const conceptResult = requirePlainObject(
     await askGroqForJSON(env.GROQ_API_KEY, {
-      systemPrompt: `From a specific page-title idea, extract TWO different search phrases:
-1. "search_concept" — the short, natural phrase a real person would type into Pinterest/Google for the underlying problem (2-5 words, lowercase, no branding).
-2. "product_search_query" — a plain, non-stylized phrase someone would use to find whether this SPECIFIC type of product actually exists for sale (e.g. "underbed dumbbell rack with wheels", not the full decorative title).
+      systemPrompt: `From a specific pet problem-solver page idea, extract TWO search phrases:
+1. "search_concept" — short, natural phrase an apartment dog or cat owner types into Pinterest/Google (2-5 words, lowercase, no branding).
+2. "product_search_query" — plain phrase used to confirm this type of pet product or setup genuinely exists for sale.
 Respond ONLY with JSON: {"search_concept": "...", "product_search_query": "..."}`,
       userPrompt: `Topic: "${topic.keyword}"\nCategory: ${topic.category_slug}`,
       temperature: 0.2,
@@ -109,7 +87,6 @@ Respond ONLY with JSON: {"search_concept": "...", "product_search_query": "..."}
     ? conceptResult.product_search_query.trim()
     : topic.keyword;
 
-  // Step 2 — best-effort autocomplete signal
   const autocomplete = await getAutocompleteSuggestions(searchConcept);
   const autocompleteInfo = autocomplete.blocked
     ? { status: 'blocked_or_unavailable', suggestions: [] }
@@ -118,20 +95,13 @@ Respond ONLY with JSON: {"search_concept": "...", "product_search_query": "..."}
     : { status: 'reachable_but_empty', suggestions: [] };
   const autocompleteLine =
     autocompleteInfo.status === 'blocked_or_unavailable'
-      ? 'endpoint blocked/unavailable — treat as NEUTRAL, not as evidence of low demand'
+      ? 'endpoint blocked/unavailable — treat as NEUTRAL'
       : autocompleteInfo.status === 'found'
       ? autocompleteInfo.suggestions.join(', ')
       : 'endpoint reachable but returned nothing for this concept';
 
-  // Step 3a — REALITY evidence (ask for images so reference URL can be preserved)
-  const { results: realityResults, provider: realityProvider } = await webSearch(
-    env,
-    productSearchQuery,
-    6,
-    { includeImages: true }
-  );
+  const { results: realityResults, provider: realityProvider } = await webSearch(env, productSearchQuery, 6);
 
-  // Fail closed if reality search returned nothing — do not guess blindly
   if (!realityResults.length) {
     const reason = `Reality search returned 0 results for "${productSearchQuery}" (${realityProvider}) — flagged for manual check.`;
     await env.DB
@@ -153,48 +123,36 @@ Respond ONLY with JSON: {"search_concept": "...", "product_search_query": "..."}
     .map((r, i) => `${i + 1}. [${domainOf(r.url)}] ${r.title} — ${(r.highlight || '').slice(0, 180)}`)
     .join('\n');
 
-  // Step 3b — SATURATION evidence
-  const { results: saturationResults, provider: saturationProvider } = await webSearch(
-    env,
-    `"${topic.keyword}"`,
-    8
-  );
+  const { results: saturationResults, provider: saturationProvider } = await webSearch(env, `"${topic.keyword}"`, 8);
   const saturationLines = saturationResults.length
     ? saturationResults
         .map((r, i) => `${i + 1}. [${domainOf(r.url)}] ${r.title} — ${(r.highlight || '').slice(0, 180)}`)
         .join('\n')
     : '(no results found for the exact full-title phrase)';
 
-  // Step 4 — final judgment
   const categoryConstraint = CATEGORY_CONSTRAINTS[topic.category_slug] || '';
 
-  const systemPrompt = `You are the Viability Checker for a Pinterest affiliate site about renter-safe, no-permanent-fixture small-space home gym setups.
+  const systemPrompt = `You are the Viability Checker for Apartment Paws, a Pinterest affiliate site about practical, renter-safe dog and cat fixes for small apartments.
 
-Check things in THIS order. The first one that fails decides the verdict:
+Check in THIS order. The first one that fails decides the verdict:
+STEP A — CATEGORY FIT: ${categoryConstraint}. Reject as "rejected_off_category" if it does not genuinely fit.
+STEP B — REALITY: Use PRODUCT SEARCH results. Reject as "rejected_not_real" if this product/setup does not genuinely exist or makes unsafe/medical cure claims.
+STEP C — DEMAND: Use autocomplete evidence. Reject as "rejected_no_volume" only if clearly dead (blocked/empty is neutral).
+STEP D — SATURATION: Use EXACT-TITLE results. Reject as "rejected_saturated" only if dominated by strong pages with this exact title/angle.
 
-STEP A — CATEGORY FIT: this category's defining constraint is: ${categoryConstraint}
-Reject as "rejected_off_category" if the topic doesn't genuinely match that specific constraint.
-
-STEP B — REALITY: use the PRODUCT SEARCH results (not the exact-title results). Reject as "rejected_not_real" if these results give no indication this type of product/setup genuinely exists.
-
-STEP C — DEMAND: judge the underlying SEARCH CONCEPT using autocomplete evidence. Reject as "rejected_no_volume" only if autocomplete clearly shows no demand (treat blocked/empty as neutral).
-
-STEP D — SATURATION: use the EXACT-TITLE search results. Reject as "rejected_saturated" if already dominated by strong competing pages covering this exact execution.
-
-Otherwise mark "viable". If evidence is genuinely ambiguous, mark "needs_manual_check".
-
+Otherwise mark "viable". If genuinely ambiguous, mark "needs_manual_check".
 Respond ONLY with JSON: {"status": "viable" | "needs_manual_check" | "rejected_off_category" | "rejected_not_real" | "rejected_no_volume" | "rejected_saturated", "reason": "one sentence naming which step decided it and why"}`;
 
-  const userPrompt = `Full candidate title: "${topic.keyword}"
-Category: ${topic.category_slug} (constraint: ${categoryConstraint})
+  const userPrompt = `Candidate title: "${topic.keyword}"
+Category: ${topic.category_slug}
 
---- STEP B (reality) — product search: "${productSearchQuery}" (provider: ${realityProvider}) ---
+--- STEP B (reality) — "${productSearchQuery}" (${realityProvider}) ---
 ${realityLines}
 
---- STEP C (demand) — distilled concept: "${searchConcept}" ---
+--- STEP C (demand) — "${searchConcept}" ---
 Autocomplete: ${autocompleteLine}
 
---- STEP D (saturation) — exact full-title search (provider: ${saturationProvider}) ---
+--- STEP D (saturation) — exact title (${saturationProvider}) ---
 ${saturationLines}`;
 
   const verdict = requirePlainObject(
@@ -215,7 +173,6 @@ ${saturationLines}`;
     STATUS.REJECTED_NO_VOLUME,
     STATUS.REJECTED_SATURATED,
   ];
-  // Never fail-open to VIABLE on malformed/unknown verdict
   const status = allowed.includes(verdict.status) ? verdict.status : STATUS.NEEDS_MANUAL_CHECK;
   const reason = typeof verdict.reason === 'string' && verdict.reason.trim()
     ? verdict.reason.trim()
@@ -244,12 +201,5 @@ ${saturationLines}`;
     await enqueueForReview(env, topic.id);
   }
 
-  return {
-    status,
-    reason,
-    searchConcept,
-    autocompleteInfo,
-    realityEvidence,
-    saturationEvidence,
-  };
+  return { status, reason, searchConcept, autocompleteInfo, realityEvidence, saturationEvidence };
 }

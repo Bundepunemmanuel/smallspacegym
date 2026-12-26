@@ -3,9 +3,10 @@
 // (images/pins/{category}-{slug}.jpg), while article pages show the clean
 // uncaptioned hero photo (images/{category}-{slug}.jpg).
 
-import { SITE_BASE_URL, PIN_WIDTH, PIN_HEIGHT, derivePinImageFileName } from '../config.js';
+import { SITE_NAME, getSiteBaseUrl, PIN_WIDTH, PIN_HEIGHT, derivePinImageFileName } from '../config.js';
 
 export async function renderFeedXml(env, boardSlug) {
+  const baseUrl = getSiteBaseUrl(env);
   const category = await env.DB
     .prepare(`SELECT slug, name, board_slug FROM categories WHERE board_slug = ?`)
     .bind(boardSlug)
@@ -30,7 +31,7 @@ export async function renderFeedXml(env, boardSlug) {
 
   const itemsXml = items
     .map((item) => {
-      const pinImageUrl = `${SITE_BASE_URL}/images/pins/${derivePinImageFileName(item.file_path)}`;
+      const pinImageUrl = `${baseUrl}/images/pins/${derivePinImageFileName(item.file_path)}`;
       const pubDate = new Date(item.published_at.replace(' ', 'T') + 'Z').toUTCString();
       return `  <item>
     <title>${escapeXml(item.title)}</title>
@@ -46,9 +47,9 @@ export async function renderFeedXml(env, boardSlug) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
 <channel>
-  <title>Small Space Gym — ${escapeXml(category.name)}</title>
-  <link>${SITE_BASE_URL}</link>
-  <description>Renter-safe, no-permanent-fixture small-space home gym ideas — ${escapeXml(category.name)}.</description>
+  <title>${escapeXml(SITE_NAME)} — ${escapeXml(category.name)}</title>
+  <link>${escapeXml(baseUrl)}</link>
+  <description>Practical dog and cat fixes for small apartments — ${escapeXml(category.name)}.</description>
 ${itemsXml}
 </channel>
 </rss>`;

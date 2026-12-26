@@ -1,12 +1,9 @@
-// Writer — Agent 3 of 7
-// Upgrades:
-//  - Reuses saved grounding_json from Viability Checker (fresh search only if empty)
-//  - Outputs a dedicated literal visual_spec (exact object shape, material, mount
-//    point, surroundings) so Image Generator never guesses from blog fluff
-//  - Picks an optional reference_image_url from saved grounding results
-//  - Enforces style & no-numbers rules in code (regex post-check + 1 retry)
+// Writer — Agent 3 of 7 (Apartment Paws)
+// Writes crisp, practical, honest 3-paragraph apartment pet problem-solver guides.
+// Enforces unique titles per category (never copies TITLE_EXAMPLES verbatim),
+// strips Unicode hyphens, bans hype/prices/brands/medical cure claims.
 
-import { STATUS, STOCK_ONLY_CATEGORIES } from '../config.js';
+import { STATUS } from '../config.js';
 import { webSearch, domainOf } from '../lib/search.js';
 import { askGroqForJSON, requirePlainObject } from '../lib/groq.js';
 import { logRun } from '../lib/log.js';
@@ -17,24 +14,24 @@ function sleep(ms) {
 }
 
 const VOICE_EXAMPLES = [
-  "Look at your closet right now. There's probably a few feet of dead space under that hanging rod — more than enough for a hook set, a small dumbbell rack, and a mat standing in the corner. No shelving, no permanent install, nothing your landlord would ever notice. Shut the door and it's gone.",
-  "Screw-in bars are everywhere, they're cheap, and they're the worst thing you can put in a rented door frame — four holes you'll be patching before you move out. Tension-mounted bars hold your full body weight with pressure and padded end caps instead, no screws, and come down in seconds when you're done.",
-  "A full-size bench probably sounds like a non-starter in your one-bedroom — until it folds down to a few inches and leans against the wall like a spare chair. We judge everything here by its folded footprint as much as its workout, because that's what actually decides whether you'll keep using it.",
-  "Sometimes the setup is this simple: a yoga block, a folded towel, and a pair of dumbbells in a bare corner. Nothing fancy, nothing in the way.",
+  'An ordinary throw blanket looks neat for ten minutes, then slides straight onto the floor the first time your dog jumps down. A fitted quilted cover built with dense microfiber and silicone backing stays flat instead, catching shedding fur before it works deep into cushion fabric. When laundry day rolls around, the whole layer comes off in seconds.',
+  'Older dogs spend most of their indoor hours sleeping, yet the hardest strain on stiff hips happens the instant they step off a bed onto slick oak floors. Pairing a solid orthopedic foam pad with a gripped woven hallway runner gives back paws steady traction on the first two steps. It is a small layout tweak that makes getting up noticeably calmer.',
+  'Cloth feeding mats soak up splashed water, trap stale kibble dust, and press dampness directly against sealed rental flooring. Setting glazed ceramic bowls inside a raised-rim silicone tray keeps drips contained on one wipeable edge until you rinse it in the sink.',
 ];
 
 const TITLE_EXAMPLES = [
-  'A Shelf Doing Double Duty',
-  'The Corner Behind the Door',
-  'Tension-Mounted, Zero Marks',
-  'Folds Flat, Disappears Fast',
-  'The One Spec Most Listings Skip',
+  'Quilted Covers That Actually Stay Put',
+  'Pairing Support Foam With Gripped Runners',
+  'Quiet Scent Work for Afternoon Energy',
+  'One Sunny Perch Over Tall Sisal',
+  'Lipped Silicone Trays for Wood Floors',
 ];
 
 const TITLE_EXAMPLE_SET = new Set(TITLE_EXAMPLES.map((t) => normalizeHyphens(t).toLowerCase().trim()));
-const BANNED_HYPE_RE = /\b(amazing|game[- ]changer|must[- ]have|revolutionary|ultimate|life[- ]changing|insane|incredible|unbelievable)\b/i;
-const SPECIFIC_NUMBER_RE = /(\$\s?\d+|\b\d+\s?(lb|lbs|pound|pounds|kg|kgs|inch|inches|in\.|cm|mm|ft|feet|foot|minutes?|mins?|hours?|hrs?|seconds?|secs?)\b)/i;
-const CONTRADICTORY_SPEC_RE = /\b(dense,\s*low[- ]density|attic space|bamboo[- ]reinforced aluminum|pull\s+(?:live\s+)?bands?\s+(?:off|from)\s+(?:an?\s+)?adhesive)\b/i;
+const BANNED_HYPE_RE = /\b(amazing|game[- ]changer|must[- ]have|revolutionary|ultimate|life[- ]changing|insane|incredible|unbelievable|miracle|guaranteed cure)\b/i;
+const SPECIFIC_NUMBER_RE = /(\$\s?\d+|\b\d+\s?(lb|lbs|pound|pounds|kg|kgs|inch|inches|in\.|cm|mm|ft|feet|foot|minutes?|mins?|hours?|hrs?|seconds?|secs?|percent|%)\b)/i;
+const MEDICAL_CLAIM_RE = /\b(cures?\s+(?:arthritis|hip dysplasia|anxiety|allergies)|treats?\s+(?:arthritis|disease)|veterinarian[- ]approved cure|replaces?\s+vet)\b/i;
+const BRAND_NAME_RE = /\b(Kong|Purina|Litter[- ]?Robot|Chewy|PetSmart|Ruggable|Casper|Orvis|Furminator|Levoit|Dyson|ChomChom)\b/i;
 
 function normalizeHyphens(text) {
   return String(text || '')
@@ -55,55 +52,35 @@ function getUpcomingSeasonNote() {
   const peak = new Date(Date.now() + 35 * 24 * 60 * 60 * 1000);
   const monthName = peak.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' });
   const m = peak.getUTCMonth() + 1;
-  if (m === 1 || m === 2 || m === 11 || m === 12) {
-    return `Upcoming season (~5 weeks ahead: ${monthName}): winter / fresh-start indoor routines. Reflect this only if it fits naturally.`;
+  if (m === 3 || m === 4 || m === 5 || m === 10) {
+    return `Upcoming season (~5 weeks ahead: ${monthName}): peak shedding and transitional indoor/outdoor mess. Mention only if natural.`;
   }
-  if (m >= 4 && m <= 7) {
-    return `Upcoming season (~5 weeks ahead: ${monthName}): warmer weather / lighter routines / balcony-friendly setups. Reflect this only if it fits naturally.`;
+  if (m === 6 || m === 7 || m === 8) {
+    return `Upcoming season (~5 weeks ahead: ${monthName}): warm weather, hydration drips, odor control, and sunlit indoor lounging. Mention only if natural.`;
   }
-  if (m === 8 || m === 9) {
-    return `Upcoming season (~5 weeks ahead: ${monthName}): moving season / back-to-routine resets for renters. Reflect this only if it fits naturally.`;
-  }
-  return `Upcoming season (~5 weeks ahead: ${monthName}): spring/fall transition indoors. Reflect this only if it fits naturally.`;
+  return `Upcoming season (~5 weeks ahead: ${monthName}): cooler indoor-heavy months, drafts on hardwood floors, and quiet afternoon routines. Mention only if natural.`;
 }
 
-export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {}) {
-  const stockList = Array.from(STOCK_ONLY_CATEGORIES);
-  const placeholders = stockList.map(() => '?').join(',');
-
-  const { results: aiPending } = await env.DB
+export async function runWriter(env, { maxPerRun = 2 } = {}) {
+  const { results: pending } = await env.DB
     .prepare(
       `SELECT t.id, t.category_slug, t.keyword, t.grounding_json
        FROM topics t
        JOIN categories c ON c.slug = t.category_slug
-       WHERE t.status = ? AND c.validated = 1 AND t.category_slug NOT IN (${placeholders})
-       ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
-                CASE WHEN t.source = 'scout' THEN t.id END DESC,
-                t.id ASC
+       WHERE t.status = ? AND c.validated = 1
+       ORDER BY (
+         SELECT COUNT(*) FROM published_pages pp WHERE pp.board_slug = c.board_slug
+       ) ASC,
+       CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
+       t.id ASC
        LIMIT ?`
     )
-    .bind(STATUS.VIABLE, ...stockList, maxAiPerRun)
+    .bind(STATUS.VIABLE, maxPerRun)
     .all();
-
-  const { results: stockPending } = await env.DB
-    .prepare(
-      `SELECT t.id, t.category_slug, t.keyword, t.grounding_json
-       FROM topics t
-       JOIN categories c ON c.slug = t.category_slug
-       WHERE t.status = ? AND c.validated = 1 AND t.category_slug IN (${placeholders})
-       ORDER BY CASE WHEN t.source = 'scout' THEN 0 ELSE 1 END,
-                CASE WHEN t.source = 'scout' THEN t.id END DESC,
-                t.id ASC
-       LIMIT ?`
-    )
-    .bind(STATUS.VIABLE, ...stockList, maxStockPerRun)
-    .all();
-
-  const pending = [...(aiPending || []), ...(stockPending || [])];
 
   const summary = [];
 
-  for (const topic of pending) {
+  for (const topic of pending || []) {
     try {
       const result = await writeOne(env, topic);
       summary.push({
@@ -111,7 +88,6 @@ export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {
         original_keyword: topic.keyword,
         title: result.title,
         visual_spec: result.visualSpec,
-        reference_image_url: result.referenceImageUrl,
         style_issues: result.styleIssues,
         meta_description: result.metaDescription,
         body_preview: result.bodyText.slice(0, 220) + (result.bodyText.length > 220 ? '…' : ''),
@@ -128,13 +104,13 @@ export async function runWriter(env, { maxAiPerRun = 2, maxStockPerRun = 1 } = {
   return summary;
 }
 
-function findStyleIssues(title, paragraphs, { visualSpec = '', categorySlug = '', existingTitles = new Set() } = {}) {
+function findStyleIssues(title, paragraphs, { categorySlug = '', existingTitles = new Set() } = {}) {
   const issues = [];
   const normTitle = normalizeHyphens(title).toLowerCase().trim();
   if (TITLE_EXAMPLE_SET.has(normTitle)) {
-    issues.push(`copied an example title verbatim ("${title}") — invent a distinct title naming this setup`);
+    issues.push(`copied example title verbatim ("${title}")`);
   } else if (existingTitles.has(normTitle)) {
-    issues.push(`title "${title}" duplicates an existing topic in ${categorySlug} — pick an original title`);
+    issues.push(`title "${title}" duplicates an existing topic in ${categorySlug}`);
   }
 
   const allText = `${title}\n${paragraphs.join('\n')}`;
@@ -143,21 +119,14 @@ function findStyleIssues(title, paragraphs, { visualSpec = '', categorySlug = ''
   if (hype) issues.push(`contains banned hype word "${hype[0]}"`);
   const num = allText.match(SPECIFIC_NUMBER_RE);
   if (num) issues.push(`contains specific numeric spec/price "${num[0]}"`);
-  const badSpec = allText.match(CONTRADICTORY_SPEC_RE);
-  if (badSpec) issues.push(`contains contradictory/unrealistic claim "${badSpec[0]}"`);
+  const med = allText.match(MEDICAL_CLAIM_RE);
+  if (med) issues.push(`contains medical cure claim "${med[0]}"`);
+  const brand = allText.match(BRAND_NAME_RE);
+  if (brand) issues.push(`contains brand name "${brand[0]}"`);
   if (paragraphs.length < 3) issues.push('must include at least 3 concrete paragraphs');
-  if (/\b(I tried|I tested|in my experience|I bought)\b/i.test(allText)) {
-    issues.push('contains false first-person testing claim');
+  if (/\b(I tried|I tested|my dog|my cat|in my experience|I bought)\b/i.test(allText)) {
+    issues.push('contains false first-person personal story/testing claim');
   }
-
-  if (visualSpec && (categorySlug === 'doorframe-bars' || categorySlug === 'no-drill-mounts')) {
-    const positiveSpec = String(visualSpec).replace(/\b(?:no|without)\s+(?:visible\s+)?(?:screws?|bolts?|flanges?|wall plates?|brackets?|drilling)\b/gi, '');
-    const forbiddenHw = positiveSpec.match(/\b(screws?|flanges?|bolted|wall plates?|drilled)\b/i);
-    if (forbiddenHw) {
-      issues.push(`visual_spec mentions "${forbiddenHw[0]}" which contradicts no-drill/doorframe rules`);
-    }
-  }
-
   return issues;
 }
 
@@ -171,16 +140,15 @@ async function resolveGrounding(env, topic) {
             title: r.title,
             url: r.url,
             highlight: r.snippet || '',
-            image: r.image || null,
           })),
           provider: parsed.reality_provider || 'cached',
         };
       }
     } catch {
-      // fall through to fresh search
+      // fall through
     }
   }
-  return webSearch(env, topic.keyword, 5, { includeImages: true });
+  return webSearch(env, topic.keyword, 5);
 }
 
 async function writeOne(env, topic) {
@@ -200,30 +168,31 @@ async function writeOne(env, topic) {
         .join('\n')
     : '(no strong grounding results — keep descriptions honest and general)';
 
-  // First HTTPS image URL found in grounding results (optional reference for FLUX.2)
-  const referenceImageUrl = groundingResults.find((r) => typeof r.image === 'string' && r.image.startsWith('https://'))?.image || null;
+  const systemPrompt = `You are the Writer for Apartment Paws, a practical Pinterest guide site for dog and cat owners living in small apartments and rentals.
 
-  const systemPrompt = `You are the Writer for a Pinterest affiliate site about renter-safe, no-permanent-fixture small-space home gym setups.
-
-VOICE — match this exactly:
+VOICE — match this calm, helpful, grounded cadence:
 ${VOICE_EXAMPLES.map((p, i) => `Example ${i + 1}: "${p}"`).join('\n\n')}
 
-Short declarative sentences, second person, dry and confident, NO exclamation marks, NO hype words ("amazing", "game-changer", "must-have", "ultimate"), NO false claims of personal testing ("I tried this"), NO specific dollar prices, weight capacities, exact dimensions, or time estimates. Keep gear references generic and unbranded (do NOT name brands like Rogue, Stamina, Peloton, or Bowflex).
-Write EXACTLY 3 solid concrete paragraphs covering: (1) how the setup fits into a real apartment, (2) practical mechanics and honest limitations (no invented hybrid materials, no contradictory specs like "dense low-density foam", no assuming regular apartments have exposed attic joists, no mixing tension bars with steel floor flanges or bolted plates), and (3) what renters should check before buying or setting up. Adhesive hooks and lightweight tension rods are for storage ONLY, never for anchoring exercise load. Use plain ASCII hyphens (-), never special Unicode hyphens.
-Keep "meta_description" under 155 characters as one complete sentence.
+RULES:
+- Second person ("your dog", "your cat", "your sofa"), clear declarative sentences, warm and practical.
+- NO exclamation marks, NO hype words ("amazing", "game-changer", "must-have", "ultimate", "miracle").
+- NO first-person testing claims ("I tried", "my dog", "I bought").
+- NO brand names (keep gear generic and unbranded).
+- NO specific dollar prices, percentages, exact dimensions, weight ratings, or time estimates.
+- NO medical cure claims (support comfort and habits honestly; never claim to cure arthritis, allergies, or anxiety).
+- Write EXACTLY 3 solid paragraphs: (1) the apartment problem and how this setup helps daily, (2) practical mechanics and honest limits/safety notes (supervision for heavy chewers, glass cleaning/tug-tests for suction perches, wood-safe backing for rentals), and (3) what buyers should measure or check before ordering.
+- Use plain ASCII hyphens (-), never special Unicode hyphens.
+- Keep "meta_description" under 155 characters as one complete sentence.
 
-TITLE STYLE — write an original 4-to-7-word title that names THIS specific object or placement (similar cadence to: ${TITLE_EXAMPLES.map((t) => `"${t}"`).join(', ')}). CRITICAL: NEVER copy any of those example titles word-for-word, and NEVER reuse a title already taken in this category.
+TITLE STYLE — write an original 4-to-7-word title (similar tone to: ${TITLE_EXAMPLES.map((t) => `"${t}"`).join(', ')}). NEVER copy any example title verbatim or reuse a title already taken in this category.
 
-ALSO REQUIRED — "visual_spec": write a 2-3 sentence LITERAL, plain physical description of what this exact gym product/setup looks like for a photographer:
-- Exact silhouette, material, color, and main components
-- Precisely how and where it rests or attaches (e.g., "matte-black steel bar wedged horizontally between painted white door jambs with rubber end caps", "low matte-black fabric-lined rolling tray sitting directly beneath a wooden bed frame clearance")
-- Keep it 100% factual and concrete, unbranded. NO screws/flanges/wall plates for doorframe-bars or no-drill-mounts, NO decorative props (no water bottles, no towels, no books, no plants), NO blog prose, NO buzzwords.
+ALSO REQUIRED — "visual_spec": 1-2 short literal sentences naming what real indoor dog or cat photo fits this article best (species, cozy room surface, lighting). Keep it simple and stock-photo searchable (e.g., "A calm golden retriever sleeping on a soft floor bed next to a woven rug in warm daylight." or "A tabby cat resting beside a sunlit apartment window.").
 
 Respond ONLY with JSON:
 {"title": "...", "paragraphs": ["...", "...", "..."], "meta_description": "...", "visual_spec": "..."}`;
 
   let userPrompt = `Category: ${topic.category_slug}
-Raw candidate idea: "${topic.keyword}"
+Raw topic idea: "${topic.keyword}"
 ${getUpcomingSeasonNote()}
 ${existingTitlesList.length ? `\nTitles ALREADY used in ${topic.category_slug} (DO NOT reuse or imitate):\n${existingTitlesList.slice(-40).map((t) => `- ${t}`).join('\n')}\n` : ''}
 Grounding evidence (provider: ${provider}):
@@ -237,7 +206,7 @@ ${groundingLines}`;
       await askGroqForJSON(env.GROQ_API_KEY, {
         systemPrompt,
         userPrompt,
-        temperature: attempt === 0 ? 0.65 : 0.4,
+        temperature: attempt === 0 ? 0.62 : 0.35,
         maxTokens: 1000,
       }),
       'Writer'
@@ -255,7 +224,6 @@ ${groundingLines}`;
     }
 
     styleIssues = findStyleIssues(candidateTitle, candidateParagraphs, {
-      visualSpec: typeof written.visual_spec === 'string' ? written.visual_spec : '',
       categorySlug: topic.category_slug,
       existingTitles: existingTitleSet,
     });
@@ -274,24 +242,23 @@ ${groundingLines}`;
     ? truncateAtWordBoundary(written.meta_description, 158)
     : truncateAtWordBoundary(paragraphs[0] || title, 158);
   const visualSpec = typeof written.visual_spec === 'string' && written.visual_spec.trim()
-    ? written.visual_spec.trim()
-    : `${topic.keyword} positioned clearly inside a clean, ordinary apartment space, plain unbranded finish.`;
+    ? normalizeHyphens(written.visual_spec.trim())
+    : `A calm indoor pet scene matching "${title}" inside a clean, sunlit apartment.`;
 
   const bodyText = paragraphs.join(' ');
   const bodyHtml = paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n');
 
   await env.DB
     .prepare(
-      `INSERT INTO page_content (topic_id, body_html, meta_description, visual_spec, reference_image_url, updated_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now'))
+      `INSERT INTO page_content (topic_id, body_html, meta_description, visual_spec, updated_at)
+       VALUES (?, ?, ?, ?, datetime('now'))
        ON CONFLICT(topic_id) DO UPDATE SET
          body_html = excluded.body_html,
          meta_description = excluded.meta_description,
          visual_spec = excluded.visual_spec,
-         reference_image_url = COALESCE(excluded.reference_image_url, page_content.reference_image_url),
          updated_at = datetime('now')`
     )
-    .bind(topic.id, bodyHtml, metaDescription, visualSpec, referenceImageUrl)
+    .bind(topic.id, bodyHtml, metaDescription, visualSpec)
     .run();
 
   await env.DB
@@ -299,14 +266,7 @@ ${groundingLines}`;
     .bind(title, STATUS.WRITTEN, topic.id)
     .run();
 
-  return {
-    title,
-    metaDescription,
-    visualSpec,
-    referenceImageUrl,
-    styleIssues,
-    bodyText,
-  };
+  return { title, metaDescription, visualSpec, styleIssues, bodyText };
 }
 
 function escapeHtml(str) {
